@@ -352,6 +352,24 @@ test('additional provider categories and versioned models are supported', async 
   assert.equal((await f.detail(path)).status, 'clear');
 });
 
+for (const status of ['flagged', 'clear']) {
+  test(status + ' image accepts nonzero text-only scores with empty applied inputs', async t => {
+    const data = fixture(status === 'flagged', 'image');
+    const result = data.results[0];
+    for (const [category, types] of Object.entries(result.category_applied_input_types)) {
+      if (types.length === 0) result.category_scores[category] = .002;
+    }
+    const f = setup(t, (_, init) => inputType(init) === 'image' ? Response.json(data) : verdict());
+    const path = await f.submit({ imageUrl: photo });
+    await f.drain();
+    const ai = await f.detail(path);
+    assert.equal(ai.status, status);
+    assert.equal(ai.imageStatus, status);
+    assert.equal(ai.imagesChecked, 1);
+    assert.equal(ai.checks[1].verdict.scores.hate, .002);
+  });
+}
+
 test('rejects an image result claiming text-only capabilities', async t => {
   const f = setup(t, () => verdict());
   const path = await f.submit({ imageUrl: photo });

@@ -64,7 +64,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 // omni-moderation returns all 13 categories. Text-only categories have an
-// empty applied-input list on image requests, even when their score is zero.
+// empty applied-input list on image requests, even when their score is nonzero.
 const visual = ["self-harm", "self-harm/intent", "self-harm/instructions", "sexual", "violence", "violence/graphic"];
 const required = [...visual, "harassment", "harassment/threatening", "hate", "hate/threatening",
   "illicit", "illicit/violent", "sexual/minors"];
@@ -113,7 +113,7 @@ function parseVerdict(data: unknown, input: "text" | "image"): Verdict {
     const applicable = input === "text" || visual.includes(name);
     if (!Array.isArray(types) || types.length > 1 || types.some(type => type !== input)
       || (required.includes(name) && applicable !== (types.length === 1))
-      || (types.length === 0 && (flag || score !== 0))) valid = false;
+      || (types.length === 0 && flag)) valid = false;
   }
   const positive = Object.values(categories).some(Boolean);
   if (!valid || result.flagged !== positive) {
