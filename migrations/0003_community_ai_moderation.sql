@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS community_ai_moderation (
   attempt INTEGER NOT NULL,
   lease TEXT NOT NULL,
   results_json TEXT NOT NULL DEFAULT '[]',
+  findings_json TEXT NOT NULL DEFAULT '{}',
   images_expected INTEGER NOT NULL,
   images_checked INTEGER NOT NULL DEFAULT 0,
   error_code TEXT,

@@ -17,11 +17,11 @@ export interface ModerationEnv {
 }
 
 export const model = "omni-moderation-latest";
-export const policy = "community-v1";
+export const policy = "community-v2";
 type Verdict = { flagged: boolean; categories: Record<string, boolean>; scores: Record<string, number> };
 export type Check = { item: string; verdict?: Verdict; error?: string };
 class Failure extends Error {
-  constructor(readonly code: string, readonly retryAfter: string | null = null) { super(code); }
+  constructor(readonly code: string, readonly retryAfter: string | null = null, readonly evidence?: Verdict) { super(code); }
 }
 
 export function content(recipe: RecipeSharePayloadV1["recipe"]) {
@@ -63,25 +63,64 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseVerdict(data: unknown): Verdict {
-  const list = record(data) && data.results;
-  const result = Array.isArray(list) && list.length === 1 && list[0];
-  if (!record(result) || typeof result.flagged !== "boolean" || !record(result.categories)
-    || !Object.keys(result.categories).length || Object.keys(result.categories).length > 32) throw new Failure("invalid_response");
-  const categories: Record<string, boolean> = {};
-  const scores: Record<string, number> = {};
-  const raw = result.category_scores;
-  if (raw !== undefined && !record(raw)) throw new Failure("invalid_response");
-  for (const [name, flag] of Object.entries(result.categories)) {
-    if (!/^[a-z][a-z0-9/-]{0,63}$/.test(name) || typeof flag !== "boolean") throw new Failure("invalid_response");
-    categories[name] = flag;
-    const score = raw?.[name];
-    if (score !== undefined) {
-      if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) throw new Failure("invalid_response");
-      scores[name] = score;
+// omni-moderation returns all 13 categories. Text-only categories have an
+// empty applied-input list on image requests, even when their score is zero.
+const visual = ["self-harm", "self-harm/intent", "self-harm/instructions", "sexual", "violence", "violence/graphic"];
+const required = [...visual, "harassment", "harassment/threatening", "hate", "hate/threatening",
+  "illicit", "illicit/violent", "sexual/minors"];
+
+// One first observation per item/category. Bound future provider extensions
+// to a single additional bucket per item, even across unlimited manual retries.
+export function findings(checks: Check[], attempt: number) {
+  const entries = [];
+  for (const { item, verdict } of checks) {
+    if (!verdict?.flagged) continue;
+    const names = Object.keys(verdict.categories).filter(k => verdict.categories[k]);
+    if (!names.length) names.push("unspecified");
+    for (const name of names) {
+      const category = required.includes(name) || name === "unspecified" ? name : "other";
+      entries.push([item + ":" + category, { item, category, attempt, score: verdict.scores[name] }]);
     }
   }
-  return { flagged: result.flagged || Object.values(categories).some(Boolean), categories, scores };
+  return Object.fromEntries(entries);
+}
+
+function parseVerdict(data: unknown, input: "text" | "image"): Verdict {
+  if (!record(data) || !Array.isArray(data.results) || !data.results.length) throw new Failure("invalid_response");
+  const result = data.results[0];
+  if (!record(result)) throw new Failure("invalid_response");
+  const flags = record(result.categories) ? result.categories : {};
+  const raw = record(result.category_scores) ? result.category_scores : {};
+  const applied = record(result.category_applied_input_types) ? result.category_applied_input_types : {};
+  const names = Object.keys(flags);
+  let valid = data.results.length === 1 && typeof data.id === "string" && !!data.id.trim()
+    && typeof data.model === "string" && /^omni-moderation-(latest|\d{4}-\d{2}-\d{2})$/.test(data.model)
+    && names.length <= 32 && required.every(k => Object.hasOwn(flags, k))
+    && Object.keys(raw).length === names.length && Object.keys(applied).length === names.length;
+  const categories: Record<string, boolean> = {};
+  const scores: Record<string, number> = {};
+  for (const name of names) {
+    const flag = flags[name];
+    const score = raw[name];
+    const types = applied[name];
+    if (!/^[a-z][a-z0-9_/-]{0,63}$/.test(name) || typeof flag !== "boolean") {
+      valid = false;
+      continue;
+    }
+    categories[name] = flag;
+    if (typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1) scores[name] = score;
+    else valid = false;
+    const applicable = input === "text" || visual.includes(name);
+    if (!Array.isArray(types) || types.length > 1 || types.some(type => type !== input)
+      || (required.includes(name) && applicable !== (types.length === 1))
+      || (types.length === 0 && (flag || score !== 0))) valid = false;
+  }
+  const positive = Object.values(categories).some(Boolean);
+  if (!valid || result.flagged !== positive) {
+    const evidence = positive || result.flagged === true ? { flagged: true, categories, scores } : undefined;
+    throw new Failure("invalid_response", null, evidence);
+  }
+  return { flagged: positive, categories, scores };
 }
 
 async function read(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
@@ -124,9 +163,10 @@ async function moderate(key: string, input: unknown, signal: AbortSignal): Promi
     throw new Failure(code, new Date(Math.max(Date.now() + 30000, delay)).toISOString());
   }
   const bytes = await read(response, 32768);
-  try {
-    return parseVerdict(JSON.parse(new TextDecoder().decode(bytes)));
-  } catch { throw new Failure("invalid_response"); }
+  let data: unknown;
+  try { data = JSON.parse(new TextDecoder().decode(bytes)); }
+  catch { throw new Failure("invalid_response"); }
+  return parseVerdict(data, typeof input === "string" ? "text" : "image");
 }
 
 async function imageResponse(env: ModerationEnv, url: string, signal: AbortSignal) {
@@ -237,7 +277,7 @@ export async function screen(env: ModerationEnv, data: ReturnType<typeof content
   } catch (e) {
     error = e instanceof Failure ? e.code : e instanceof Error && /^(Abort|Timeout)Error$/.test(e.name) ? "timeout" : "network";
     retryAfter = e instanceof Failure ? e.retryAfter : null;
-    checks.push({ item, error });
+    checks.push({ item, error, ...(e instanceof Failure && e.evidence ? { verdict: e.evidence } : {}) });
   }
   const status = !checks[0]?.verdict ? "error" : error ? "incomplete"
     : checks.some(c => c.verdict?.flagged) ? "flagged" : "clear";

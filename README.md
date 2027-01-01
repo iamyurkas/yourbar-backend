@@ -736,7 +736,9 @@ and `COMMUNITY_AI_MODERATION_DRY_RUN="true"`. Disabled Workers skip the AI
 table and provider entirely and need no key. Dry run stores and exposes
 results to admins. Setting dry run to false only changes the recorded mode.
 
-By default staging reads its own R2 bucket. For mobile photos hosted on the
+Development clients testing staging moderation should upload photos to
+`https://staging-api.yourbar.app/api/images` and submit recipes to the same
+staging origin. By default staging reads its own R2 bucket. For mobile photos hosted on the
 production API, **only after authorizing public production reads**, append
 `--var "COMMUNITY_AI_IMAGE_ORIGIN:https://api.yourbar.app"` to the staging
 enable command. This allows only public HTTPS GETs for canonical
@@ -764,13 +766,74 @@ const detail = queue + "/" + encodeURIComponent("SUBMISSION_ID");
 (await (await fetch(detail)).json()).aiModeration;
 ```
 
-List summaries include status, flagged categories and image counts. Detail
-adds attempts and per-item category flags and scores. Image indexes follow
-unique URL order, cocktail first, then ingredients and their nested details.
-Only a complete check can return clear or flagged. An incomplete check may
-still have flagged=true. A null flag means no definitive negative result.
-Pending with screening_required means there is no current job result.
+### Reading administrator results
+
+The list and detail expose independent text, image and video states. Detail
+also includes current checks, category scores, the attempt number and a video
+ID when available. Image indexes follow unique URL order, cocktail first,
+then ingredients and nested details. Check `textScreened` and
+`allImagesScreened` for coverage. A partial result can still raise a warning.
+
+`attemptStatus` tracks the current provider job. `currentFlagged` and
+`categories` describe only that attempt. An unknown verdict is null.
+`status` and `flagged` also account for unresolved previous warnings.
+A clean retry cannot remove a warning. For example, these selected fields
+show a failed retry after a positive text result.
+
+```json
+{
+  "status": "error", "attemptStatus": "error", "flagged": true,
+  "currentFlagged": null, "errorCode": "timeout", "retryAction": "retry",
+  "historicalFindings": [
+    { "item": "text", "category": "violence", "attempt": 1, "score": 0.98 }
+  ]
+}
+```
+
+Migration 0003 includes `findings_json` on the single job row. A guarded
+completion merges the first positive observation per item and category.
+The maximum is four items times 15 buckets (13 known categories, other and
+unspecified). No retry log grows with attempts. A claim clears only current
+checks for the same checksum. A changed checksum starts fresh, and deleting
+a submission cascades to its findings. If you applied an earlier draft of
+0003 locally, use a fresh disposable local database for these tests.
+Pending with screening_required means there is no applicable job result.
 Disabled hides stored results without deleting them.
+
+The validator checks the [OpenAI moderation schema](https://github.com/openai/openai-node/blob/master/src/resources/moderations.ts)
+including the category flags, scores and applied input types. Only six
+categories apply to images. A malformed response cannot clear an item.
+Positive signals from a partial response still appear for human review.
+
+### Video review
+
+A missing video is `not_applicable`. Every submitted video is
+`pending_review`, including unsupported links and unresolved short links.
+For example, a submission with a YouTube URL and screened photos can show
+these fields.
+
+```json
+{
+  "status": "incomplete", "attemptStatus": "clear", "textStatus": "clear",
+  "imageStatus": "clear", "videoStatus": "pending_review",
+  "videoPlatform": "youtube", "requiresManualReview": true,
+  "reviewReasons": ["video_requires_manual_review"], "canRetry": false
+}
+```
+
+`src/video.ts` identifies HTTPS links locally and strips tracking parameters
+from its internal descriptor. The original URL and checksum are preserved.
+No video URL is sent for screening or fetched. Future YouTube Data API,
+TikTok oEmbed or Instagram official adapters can use the platform and ID
+to obtain metadata for separate checks. Short links need future resolution.
+No independent video decision is stored yet. Human approval still publishes
+the entire recipe including its link, so inspect links before approval.
+
+### Retry guidance
+
+`retryAction` recommends retry, wait, configure, manual_review or none.
+`canRetry` indicates a recommended immediate retry. Video-only review never
+reopens a completed provider job. Every publication still needs a human.
 
 For a pending human review, fix the cause first. Check the secret for
 missing_key or provider_auth, apply the migration for storage_unavailable,
