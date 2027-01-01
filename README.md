@@ -681,3 +681,154 @@ npm run check
 3. Smoke-test `GET /health`, `POST /api/recipes`, `GET /api/recipes/:id`, `/r/:id`, and `POST /api/images`.
 4. Create/bind production D1 and apply its migration only after explicit approval.
 5. Configure production auth/Access secrets, then enable flags incrementally after manual approval.
+
+## Advisory Community screening (Phase 1)
+
+Only a human administrator can publish, reject or delete. Both new recipes and
+updates enter the existing pending queue. The current published recipe stays
+live during update review. Link sharing, global image uploads and the review UI
+are unchanged.
+
+After D1 inserts a submission, the Worker claims a row in
+`community_ai_moderation` before handing the task to `waitUntil`. Calls without
+an execution context await the task. A duplicate submission returns the existing
+mobile response without scheduling work. One row per submission records the
+server recipe checksum, policy version, provider, model, attempt, timestamps,
+dry-run setting and per-item results. A random lease fences late completions.
+Deleting the submission cascades to this table. No AI writes touch decisions
+or audit events. Bump the policy version when changing screening rules.
+Results are snapshots. They are never shared between submissions.
+
+### Staging setup (PowerShell, for a future authorized rollout)
+
+Use Node 22.13+ or Node 24, the existing staging D1, KV and R2 bindings, and
+a Wrangler login for the correct Cloudflare account. Confirm the staging
+Access policy and existing CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD secrets.
+Inspect all pending migrations before applying them. Migration 0003 adds a
+table and index and leaves existing rows alone. There is no bulk backfill.
+
+Create a dedicated project key in the [OpenAI dashboard](https://platform.openai.com/api-keys)
+with write access limited to Moderations where supported. Verify free endpoint
+availability and project limits before use. Paste the key only into the
+interactive secret prompt. Secret updates may deploy a Worker version.
+
+```powershell
+npm ci
+npm run check
+npx wrangler whoami
+npm run inspect:staging-secrets
+npx wrangler d1 migrations list yourbar-community-staging --env staging --remote
+npm run migrate:staging
+npx wrangler secret put OPENAI_API_KEY --env staging
+npm run deploy:staging
+```
+
+The first deployment leaves screening off. To enable it for a staging test
+without changing the checked-in defaults, run the following from PowerShell.
+
+```powershell
+npm run validate:staging
+npx wrangler deploy --env staging --var "COMMUNITY_AI_MODERATION_ENABLED:true" --var "COMMUNITY_AI_MODERATION_DRY_RUN:true"
+```
+
+Both environments default to `COMMUNITY_AI_MODERATION_ENABLED="false"`
+and `COMMUNITY_AI_MODERATION_DRY_RUN="true"`. Disabled Workers skip the AI
+table and provider entirely and need no key. Dry run stores and exposes
+results to admins. Setting dry run to false only changes the recorded mode.
+
+By default staging reads its own R2 bucket. For mobile photos hosted on the
+production API, **only after authorizing public production reads**, append
+`--var "COMMUNITY_AI_IMAGE_ORIGIN:https://api.yourbar.app"` to the staging
+enable command. This allows only public HTTPS GETs for canonical
+`/images/<64 lowercase hex digits>.<jpg|png|webp>` paths. No cookies,
+credentials, redirects, alternate ports or query strings are accepted.
+The existing public GET handler refreshes retention and may clean up expired
+objects. Leave this option unset for isolated staging tests. Never bind the
+production bucket to staging.
+
+**Production** has no active Community D1 binding in this configuration.
+Do not use the unqualified deploy commands for staging. A future production
+rollout requires separate approval, its own verified D1 binding, migrations,
+storage, Access configuration and secret. No production commands are needed here.
+
+### Verification and recovery
+
+In a signed-in Cloudflare Access admin browser on the staging API origin,
+inspect the list and detail JSON. Run these commands in the browser console,
+substituting a pending submission ID from the list.
+
+```js
+const queue = "/api/admin/community/submissions";
+await (await fetch(queue + "?status=pending")).json();
+const detail = queue + "/" + encodeURIComponent("SUBMISSION_ID");
+(await (await fetch(detail)).json()).aiModeration;
+```
+
+List summaries include status, flagged categories and image counts. Detail
+adds attempts and per-item category flags and scores. Image indexes follow
+unique URL order, cocktail first, then ingredients and their nested details.
+Only a complete check can return clear or flagged. An incomplete check may
+still have flagged=true. A null flag means no definitive negative result.
+Pending with screening_required means there is no current job result.
+Disabled hides stored results without deleting them.
+
+For a pending human review, fix the cause first. Check the secret for
+missing_key or provider_auth, apply the migration for storage_unavailable,
+and check image availability, expiry, format, origin and limits for image
+errors. After rate limiting or provider HTTP errors, wait until retryAfter
+(at least 30 seconds, respecting a longer Retry-After). Retry manually with
+the same authenticated admin session.
+
+```js
+await fetch(detail + "/ai-moderation/retry", { method: "POST" });
+```
+
+HTTP 202 claims one attempt. Refresh detail to see results. HTTP 409 means
+disabled, already reviewed, completed, busy or cooling down. A processing
+lease becomes stale after 90 seconds, including when a Worker stops or
+D1 fails during completion. Retry can also start an unscreened submission.
+Each retry repeats the full screen. There are no automatic retries, queues
+or paid fallbacks. Manual review remains available throughout.
+
+For rollback, run `npm run deploy:staging` with the checked-in disabled
+defaults and no overrides. Verify disabled on a new submission. In-flight
+work may finish. Leave migration 0003 in place. The previous Worker can
+also run with this additive schema. Revoke an unused or compromised key.
+
+### Acceptance checks and limitations
+
+- Submit multilingual text and a staging photo plus a custom ingredient
+  photo. Verify counts, category detail and pending human status. Repeat the
+  submission and verify the attempt count stays unchanged.
+- Submit an update, verify the original remains visible, reject the update
+  and verify the original is unchanged. Approve another submission manually.
+- Try a missing photo and a disallowed URL. Expect incomplete. Use mocked
+  tests for flags, throttling and outages. Check unsigned detail and retry
+  requests are denied and mobile/feed responses contain no screening fields.
+- Run `npm run check` locally. Screening tests use in-memory SQLite with
+  existing Community data and mocked fetch. They require Node with node:sqlite.
+
+Only the free OpenAI **omni-moderation-latest** endpoint receives the
+deduplicated recipe text and eligible image bytes as data URLs. Authentication
+metadata, IDs, source metadata and image URLs are excluded. Free text and
+photos may themselves contain personal information or EXIF metadata. Review
+user notice, consent, retention and [provider data controls](https://platform.openai.com/docs/guides/your-data)
+before enabling. D1 stores verdicts and sanitized codes, without image copies
+or provider response bodies. The existing staging unverified login can be
+spoofed and makes submission abuse possible. Keep Access protection on admin
+routes and monitor quotas before expanding access.
+
+One text request plus up to three image requests, and optionally up to three
+public image GETs, run sequentially. Identical image hashes share a verdict.
+There is a 5 MiB aggregate image budget capped by MAX_IMAGE_BYTES, a five-second
+limit per operation and a 22-second screening deadline. Large photos can still
+exhaust Free Worker CPU before completion. Check Worker metrics and D1, KV,
+R2 and provider quotas during staging tests. Disable screening on sustained
+limits. No additional service is provisioned.
+
+No client catalogue claim is trusted. Unknown hosts, legacy UUID image keys,
+excess photos and unsupported formats require manual inspection. Checks use
+file signatures, MIME and SHA-256, with final decoding by the provider.
+Video links are excluded. Screening cannot establish culinary safety,
+quality, cocktail relevance or what a photograph represents. Model behavior
+and language coverage may change. Review all submissions manually.
