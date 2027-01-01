@@ -1,10 +1,12 @@
+import { retry, schedule, summaries, type Background } from "./moderation-jobs.js";
+import type { ModerationEnv } from "./moderation.js";
 import { AuthError, getOptionalUser, requireAdmin, requireUser, type AuthEnv, type AuthenticatedUser } from "./auth.js";
 import type { D1Database } from "./d1.js";
 import { isJsonContentType, jsonError, jsonResponse } from "./http.js";
 import { recipeChecksum } from "./checksum.js";
 import { validateRecipeSharePayloadV1, type CommunityRecipeListItemDTO, type RecipeSharePayloadV1, type RecipeTag } from "./schema.js";
 
-export interface CommunityEnv extends AuthEnv {
+export interface CommunityEnv extends AuthEnv, ModerationEnv {
   YOURBAR_DB?: D1Database;
   COMMUNITY_FEATURE_ENABLED?: string;
   COMMUNITY_SUBMISSIONS_ENABLED?: string;
@@ -156,7 +158,7 @@ async function publishedRecipe(database: D1Database, recipeId: string, user: Aut
   return user ? statement.bind(user.id, user.id, recipeId).first<RecipeRow>() : statement.bind(recipeId).first<RecipeRow>();
 }
 
-async function createSubmission(request: Request, env: CommunityEnv, database: D1Database): Promise<Response> {
+async function createSubmission(request: Request, env: CommunityEnv, database: D1Database, ctx?: Background): Promise<Response> {
   if (!enabled(env.COMMUNITY_SUBMISSIONS_ENABLED)) return jsonError("feature_disabled", "Community submissions are disabled", 404);
   const body = await jsonBody(request, env);
   if (body instanceof Response) return body;
@@ -234,12 +236,14 @@ async function createSubmission(request: Request, env: CommunityEnv, database: D
     if (duplicate) return jsonResponse({ ...submissionDto(duplicate), duplicate: true, alreadyPublished: false });
     return jsonError("conflict", "An equivalent submission is already awaiting moderation", 409);
   }
+  await schedule(env, database, submissionId, checksum, validation.value, ctx)
+    .catch(() => console.warn("community_ai_schedule_failed"));
   return jsonResponse({ id: submissionId, status: "pending", createdAt: now, recipeChecksum: checksum, googleLogin,
     submissionType: targetRecipeId ? "update" : "create", targetRecipeId, baseRecipeChecksum: targetRecipe?.recipe_checksum ?? null,
     duplicate: false, alreadyPublished: false }, 201);
 }
 
-async function listSubmissions(url: URL, database: D1Database): Promise<Response> {
+async function listSubmissions(url: URL, database: D1Database, env: CommunityEnv): Promise<Response> {
   const status = url.searchParams.get("status") ?? "pending";
   if (!SUBMISSION_STATUSES.has(status)) return jsonError("validation_failed", "status must be pending, approved, or rejected", 400);
   const limit = positiveLimit(url.searchParams.get("limit"));
@@ -255,23 +259,25 @@ async function listSubmissions(url: URL, database: D1Database): Promise<Response
       .bind(status, limit + 1, offset).all<SubmissionRow>();
   const rows = result.results ?? [];
   const pageRows = rows.slice(0, limit);
+  const ai = await summaries(env, database, pageRows);
   const approvedTargets = status === "approved"
     ? await Promise.all(pageRows.map((row) => database.prepare("SELECT * FROM community_recipes WHERE submission_id = ?").bind(row.id).first<RecipeRow>()))
     : [];
   const hasMore = rows.length > limit;
   return jsonResponse({
-    items: pageRows.map((row, index) => submissionDto(row, true, approvedTargets[index] ?? null)),
+    items: pageRows.map((row, index) => ({ ...submissionDto(row, true, approvedTargets[index] ?? null), aiModeration: ai.get(row.id) })),
     nextCursor: hasMore ? encodeCursor(offset + limit, fingerprint) : null,
   });
 }
 
-async function getSubmission(submissionId: string, database: D1Database): Promise<Response> {
+async function getSubmission(submissionId: string, database: D1Database, env: CommunityEnv): Promise<Response> {
   const row = await database.prepare("SELECT * FROM community_submissions WHERE id = ?").bind(submissionId).first<SubmissionRow>();
   if (!row) return jsonError("not_found", "Community submission was not found", 404);
   const target = row.target_recipe_id
     ? await database.prepare("SELECT * FROM community_recipes WHERE id = ?").bind(row.target_recipe_id).first<RecipeRow>()
     : await database.prepare("SELECT * FROM community_recipes WHERE submission_id = ?").bind(row.id).first<RecipeRow>();
-  return jsonResponse(submissionDto(row, true, target));
+  const ai = await summaries(env, database, [row], true);
+  return jsonResponse({ ...submissionDto(row, true, target), aiModeration: ai.get(row.id) });
 }
 
 async function deletePublishedRecipe(database: D1Database, recipeId: string, adminId: string): Promise<Response> {
@@ -438,19 +444,22 @@ async function rateRecipe(request: Request, env: CommunityEnv, database: D1Datab
   return jsonResponse({ ratingCount: updated.rating_count, ratingSum: updated.rating_sum, averageRating: average(updated), currentUserRating: updated.current_user_rating ?? null });
 }
 
-export async function handleCommunityRequest(request: Request, env: CommunityEnv, path: string, url: URL): Promise<Response | null> {
+export async function handleCommunityRequest(request: Request, env: CommunityEnv, path: string, url: URL, ctx?: Background): Promise<Response | null> {
   const isCommunity = path.startsWith("/api/community/") || path.startsWith("/api/admin/community/");
   if (!isCommunity) return null;
   if (!enabled(env.COMMUNITY_FEATURE_ENABLED)) return jsonError("feature_disabled", "Community feature is disabled", 404);
   const database = db(env);
   if (database instanceof Response) return database;
 
-  if (path === "/api/community/submissions") return request.method === "POST" ? createSubmission(request, env, database) : jsonError("method_not_allowed", "Method not allowed", 405);
+  if (path === "/api/community/submissions") return request.method === "POST" ? createSubmission(request, env, database, ctx) : jsonError("method_not_allowed", "Method not allowed", 405);
   if (path.startsWith("/api/admin/community/")) {
     if (!enabled(env.COMMUNITY_ADMIN_ENABLED)) return jsonError("feature_disabled", "Community administration is disabled", 404);
     let admin;
     try { admin = await requireAdmin(request, env); } catch (error) { return error instanceof AuthError ? error.response : jsonError("unauthorized", "Administrator authentication is required", 401); }
-    if (path === "/api/admin/community/submissions") return request.method === "GET" ? listSubmissions(url, database) : jsonError("method_not_allowed", "Method not allowed", 405);
+    if (path === "/api/admin/community/submissions") return request.method === "GET" ? listSubmissions(url, database, env) : jsonError("method_not_allowed", "Method not allowed", 405);
+    const retryMatch = path.match(/^\/api\/admin\/community\/submissions\/([^/]+)\/ai-moderation\/retry$/);
+    if (retryMatch?.[1]) return request.method === "POST" ? retry(env, database, retryMatch[1], ctx)
+      : jsonError("method_not_allowed", "Method not allowed", 405);
     const recipeMatch = path.match(/^\/api\/admin\/community\/recipes\/([^/]+)$/);
     if (recipeMatch?.[1]) {
       if (request.method === "DELETE") return deletePublishedRecipe(database, recipeMatch[1], admin.id);
@@ -458,7 +467,7 @@ export async function handleCommunityRequest(request: Request, env: CommunityEnv
     }
     const match = path.match(/^\/api\/admin\/community\/submissions\/([^/]+)$/);
     if (match?.[1]) {
-      if (request.method === "GET") return getSubmission(match[1], database);
+      if (request.method === "GET") return getSubmission(match[1], database, env);
       if (request.method === "PATCH") return moderate(request, env, database, match[1], admin.id);
       if (request.method === "DELETE") return deleteRejectedSubmission(database, match[1]);
       return jsonError("method_not_allowed", "Method not allowed", 405);

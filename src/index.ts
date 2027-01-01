@@ -1,3 +1,4 @@
+import type { ModerationEnv } from "./moderation.js";
 import { generateRecipeId, isValidRecipeId } from "./ids.js";
 import { bytesChecksum, recipeChecksum } from "./checksum.js";
 export { recipeChecksum } from "./checksum.js";
@@ -32,14 +33,14 @@ type RecipeImageListObject = {
   customMetadata?: Record<string, string>;
 };
 
-type RecipeImageBucket = {
+export type RecipeImageBucket = {
   get(key: string): Promise<RecipeImageObject | null>;
   put(key: string, value: ArrayBuffer, options?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }): Promise<unknown>;
   delete(key: string): Promise<unknown>;
   list(options?: { limit?: number; cursor?: string; include?: string[] }): Promise<{ objects: RecipeImageListObject[]; cursor?: string; truncated?: boolean }>;
 };
 
-export interface Env {
+export interface Env extends ModerationEnv {
   RECIPE_SHARES: RecipeShareKV;
   RECIPE_IMAGES?: RecipeImageBucket;
   PUBLIC_BASE_URL?: string;
@@ -1681,7 +1682,7 @@ function requestFailureResponse(error: unknown, requestId: string, path: string,
   }, { "X-Request-Id": requestId });
 }
 
-export async function handleRequest(request: Request, env: Env): Promise<Response> {
+export async function handleRequest(request: Request, env: Env, ctx?: import("./moderation-jobs.js").Background): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const requestId = request.headers.get("X-Request-Id")?.trim() || crypto.randomUUID();
@@ -1712,7 +1713,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       else if (request.method !== "GET") response = jsonError("method_not_allowed", "Method not allowed", 405, undefined, { Allow: "GET" });
       else response = assetResponse;
     } else {
-      const communityResponse = await handleCommunityRequest(request, env, path, url);
+      const communityResponse = await handleCommunityRequest(request, env, path, url, ctx);
       if (communityResponse) {
         response = communityResponse;
       } else if (path === "/api/images") {
