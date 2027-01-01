@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
-const validator = new URL('../tools/validate-community-config.mjs', import.meta.url).pathname;
+const validator = join(import.meta.dirname, '../tools/validate-community-config.mjs');
 
 async function validate(stagingSection) {
   const directory = await mkdtemp(join(tmpdir(), 'yourbar-config-'));

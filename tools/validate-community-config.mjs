@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 const environment = process.argv[2] ?? "production";
-const configPath = process.argv[3] ? new URL(process.argv[3], `file://${process.cwd()}/`) : new URL("../wrangler.toml", import.meta.url);
+const configPath = process.argv[3] ?? new URL("../wrangler.toml", import.meta.url);
 if (environment !== "production" && environment !== "staging") {
   console.error("Usage: node tools/validate-community-config.mjs [production|staging]");
   process.exit(2);
