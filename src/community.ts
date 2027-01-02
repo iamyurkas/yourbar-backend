@@ -29,7 +29,7 @@ type RecipeRow = {
   status: "published" | "hidden"; save_count: number; rating_count: number; rating_sum: number;
   name_normalized: string; search_tokens_json: string; tag_ids_json: string; method_ids_json: string;
   random_key: string; published_at: string; updated_at: string;
-  current_user_saved?: number | null; current_user_rating?: number | null;
+  current_user_saved?: number | null; current_user_rating?: number | null; rating_owner?: string | null;
 };
 
 const SORTS = new Set(["newest", "topRated", "mostSaved", "alphabetical", "random"]);
@@ -151,20 +151,36 @@ function seedNumber(seed: string): number {
 async function optionalUser(request: Request, env: CommunityEnv): Promise<AuthenticatedUser | null | Response> {
   try { return await getOptionalUser(request, env); } catch (error) { return error instanceof AuthError ? error.response : jsonError("unauthorized", "Invalid authentication", 401); }
 }
-// Historical self-ratings can remain in storage but must not affect personalization or totals.
+// Legacy publications may have a submission owner but no author_user_id.
+// Opaque subjects are case-sensitive. Only Google login keys are folded.
+const ratingOwner = `COALESCE(NULLIF(r.author_user_id, ''),
+  (SELECT submitter_user_id FROM community_submissions WHERE id=r.submission_id), '')`;
+const excludeAuthorSql = `x.user_id <> ${ratingOwner}
+  AND lower(trim(x.user_id)) <> ('google:' || lower(trim(r.author_google_login)))`;
 const readerRatingSql = `(SELECT rating FROM community_recipe_ratings x
-  WHERE x.recipe_id = r.id AND x.user_id = ?
-    AND x.user_id <> COALESCE(r.author_user_id, '')
-    AND x.user_id <> ('google:' || lower(trim(r.author_google_login))))`;
-const excludeAuthorSql = `user_id <> COALESCE(community_recipes.author_user_id, '')
-  AND user_id <> ('google:' || lower(trim(community_recipes.author_google_login)))`;
+  WHERE x.recipe_id = r.id AND x.user_id = ? AND ${excludeAuthorSql})`;
+
+function isRatingAuthor(recipe: RecipeRow, user: AuthenticatedUser): boolean {
+  const login = recipe.author_google_login.trim().toLowerCase();
+  return user.id === (recipe.rating_owner ?? recipe.author_user_id) ||
+    user.id.trim().toLowerCase() === "google:" + login || user.email?.trim().toLowerCase() === login;
+}
+
+function recountRatings(database: D1Database, recipeId: string, now: string, requireChange = false) {
+  return database.prepare(`UPDATE community_recipes AS r SET
+    (rating_count, rating_sum) = (SELECT COUNT(*), COALESCE(SUM(x.rating), 0)
+      FROM community_recipe_ratings x WHERE x.recipe_id=r.id AND ${excludeAuthorSql}),
+    updated_at=? WHERE r.id=?${requireChange ? " AND changes()=1" : ""}`).bind(now, recipeId);
+}
 
 async function publishedRecipe(database: D1Database, recipeId: string, user: AuthenticatedUser | null): Promise<RecipeRow | null> {
   const statement = database.prepare(`SELECT r.*,
     ${user ? "EXISTS(SELECT 1 FROM community_recipe_saves s WHERE s.recipe_id = r.id AND s.user_id = ?)" : "0"} AS current_user_saved,
-    ${user ? readerRatingSql : "NULL"} AS current_user_rating
+    ${user ? readerRatingSql : "NULL"} AS current_user_rating, ${ratingOwner} AS rating_owner
     FROM community_recipes r WHERE r.id = ? AND r.status = 'published'`);
-  return user ? statement.bind(user.id, user.id, recipeId).first<RecipeRow>() : statement.bind(recipeId).first<RecipeRow>();
+  const row = await (user ? statement.bind(user.id, user.id, recipeId) : statement.bind(recipeId)).first<RecipeRow>();
+  if (row && user && isRatingAuthor(row, user)) row.current_user_rating = null;
+  return row;
 }
 
 async function createSubmission(request: Request, env: CommunityEnv, database: D1Database, ctx?: Background): Promise<Response> {
@@ -419,6 +435,8 @@ async function approve(database: D1Database, row: SubmissionRow, adminId: string
       WHERE json_extract(c.value,'$.verdict.flagged') IS NOT 0 OR json_extract(c.value,'$.error') IS NOT NULL))`
     : targetRecipe ? " AND EXISTS (SELECT 1 FROM community_recipes WHERE id=? AND recipe_checksum=? AND status='published')" : "";
   const guardArgs = version ? [policy, model, version] : targetRecipe ? [recipeId, row.base_recipe_checksum] : [];
+  const ownerChanged = targetRecipe && (targetRecipe.author_user_id !== row.submitter_user_id ||
+    targetRecipe.author_google_login.trim().toLowerCase() !== row.author_google_login.trim().toLowerCase());
   const writes = await database.batch([
     database.prepare(`UPDATE community_submissions SET status = 'approved', moderator_notes = ?, reviewed_at = ?, reviewed_by = ?
       WHERE id = ? AND status = 'pending' AND recipe_checksum=? AND payload_json=? AND target_recipe_id IS ? AND base_recipe_checksum IS ?
@@ -428,6 +446,7 @@ async function approve(database: D1Database, row: SubmissionRow, adminId: string
     recipeMutation,
     database.prepare(`INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason)
       SELECT ?, ?, ?, 'approve', ?, ?, ?, NULL WHERE changes()=1`).bind(eventId, adminId, now, submissionId, recipeId, notes),
+    ...(ownerChanged ? [recountRatings(database, recipeId, now, true)] : []),
   ]);
   if (writes[0]?.meta?.changes !== 1) return jsonError("conflict", "Review changed. Refresh the queue.", 409);
   return jsonResponse({ ...submissionDto({ ...row, status: "approved", moderator_notes: notes, reviewed_at: now, reviewed_by: adminId }, true, targetRecipe), recipeId });
@@ -466,10 +485,11 @@ async function listRecipes(request: Request, env: CommunityEnv, database: D1Data
   if (user) selectValues.push(user.id, user.id);
   if (sort === "random") values.push(seedNumber(seed));
   values.push(limit + 1, offset);
-  const result = await database.prepare(`SELECT r.*, ${savedSql} AS current_user_saved, ${ratingSql} AS current_user_rating
+  const result = await database.prepare(`SELECT r.*, ${savedSql} AS current_user_saved, ${ratingSql} AS current_user_rating, ${user ? ratingOwner : "NULL"} AS rating_owner
     FROM community_recipes r WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`).bind(...selectValues, ...values).all<RecipeRow>();
   const rows = result.results ?? [];
   const hasMore = rows.length > limit;
+  if (user) for (const row of rows) if (isRatingAuthor(row, user)) row.current_user_rating = null;
   return jsonResponse({ items: rows.slice(0, limit).map((row) => recipeDto(row, env)), nextCursor: hasMore ? encodeCursor(offset + limit, fingerprint) : null });
 }
 
@@ -501,33 +521,37 @@ async function rateRecipe(request: Request, env: CommunityEnv, database: D1Datab
   const recipe = await publishedRecipe(database, recipeId, user);
   if (!recipe) return jsonError("not_found", "Community recipe was not found", 404);
   // Allow removal of a legacy self-rating but never create or replace one.
-  const authorLogin = recipe.author_google_login.trim().toLowerCase();
-  if (!remove && (user.id === recipe.author_user_id || user.id === "google:" + authorLogin ||
-      user.email?.trim().toLowerCase() === authorLogin)) {
+  if (!remove && isRatingAuthor(recipe, user)) {
     return jsonError("author_rating_forbidden", "Authors cannot rate their own Community recipes", 403);
   }
   const now = new Date().toISOString();
   let mutation;
   if (remove) {
     mutation = database.prepare("DELETE FROM community_recipe_ratings WHERE recipe_id = ? AND user_id = ?").bind(recipeId, user.id);
+    if (env.COMMUNITY_USER_AUTH_MODE === "unverified" && user.id.startsWith("google:") && isRatingAuthor(recipe, user)) {
+      mutation = database.prepare("DELETE FROM community_recipe_ratings WHERE recipe_id=? AND lower(trim(user_id))=?")
+        .bind(recipeId, user.id.toLowerCase());
+    }
   } else {
     const body = await jsonBody(request, env);
     if (body instanceof Response) return body;
     if (!object(body) || !Number.isInteger(body.rating) || Number(body.rating) < 1 || Number(body.rating) > 5) return jsonError("validation_failed", "rating must be an integer from 1 to 5", 400);
-    mutation = database.prepare(`INSERT INTO community_recipe_ratings (recipe_id, user_id, rating, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(recipe_id, user_id) DO UPDATE SET rating=excluded.rating, updated_at=excluded.updated_at`).bind(recipeId, user.id, body.rating, now, now);
+    // Fence the upsert against a publication change during request parsing.
+    mutation = database.prepare(`INSERT INTO community_recipe_ratings (recipe_id, user_id, rating, created_at, updated_at)
+      SELECT ?, ?, ?, ?, ? FROM community_recipes r
+      WHERE r.id=? AND r.status='published' AND r.submission_id=?
+        AND r.author_user_id IS ? AND r.author_google_login=? AND ${ratingOwner}=?
+      ON CONFLICT(recipe_id, user_id) DO UPDATE SET rating=excluded.rating, updated_at=excluded.updated_at`)
+      .bind(recipeId, user.id, body.rating, now, now, recipeId, recipe.submission_id, recipe.author_user_id,
+        recipe.author_google_login, recipe.rating_owner ?? recipe.author_user_id ?? "");
   }
-  await database.batch([
-    mutation,
-    database.prepare(`UPDATE community_recipes SET
-      rating_count = (SELECT COUNT(*) FROM community_recipe_ratings WHERE recipe_id = ?
-        AND ${excludeAuthorSql}),
-      rating_sum = COALESCE((SELECT SUM(rating) FROM community_recipe_ratings WHERE recipe_id = ?
-        AND ${excludeAuthorSql}), 0),
-      updated_at = ? WHERE id = ?`).bind(recipeId, recipeId, now, recipeId),
-  ]);
+  const writes = await database.batch([mutation, recountRatings(database, recipeId, now, !remove)]);
   const updated = await publishedRecipe(database, recipeId, user);
   if (!updated) return jsonError("not_found", "Community recipe was not found", 404);
+  if (!remove && writes[0]?.meta?.changes === 0) {
+    if (isRatingAuthor(updated, user)) return jsonError("author_rating_forbidden", "Authors cannot rate their own Community recipes", 403);
+    return jsonError("conflict", "Recipe changed. Refresh before rating.", 409);
+  }
   return jsonResponse({ ratingCount: updated.rating_count, ratingSum: updated.rating_sum, averageRating: average(updated), currentUserRating: updated.current_user_rating ?? null });
 }
 

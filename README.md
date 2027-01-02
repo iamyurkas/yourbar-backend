@@ -586,6 +586,25 @@ Exact duplicate submissions from the same authenticated author are deduplicated 
 
 The feed implements cursor pagination (default 20, maximum 50), `q`, `tagIds`, `methodIds`, `savedByMe`, and `newest`, `topRated`, `mostSaved`, `alphabetical`, or deterministic seeded `random` sorting. A cursor is tied to its original query and cannot be reused with different filters. Save/rating mutations and aggregate recounts run in a single D1 `batch()` transaction, making duplicate saves and rating replacement atomic without migration-time triggers.
 
+#### Author ratings
+
+`PUT /api/community/recipes/:id/rating` returns HTTP 403 with `author_rating_forbidden` for an author's new or replacement vote. Only the session identity and stored publication determine ownership. The rating body supplies the score. An author may still use DELETE to remove their own historical vote. Repeated deletion is safe. The existing rating response fields and one-vote-per-user key are unchanged. If a publication changes during a PUT, refresh after HTTP 409 before deciding whether to resubmit.
+
+The Worker matches case-sensitive user IDs, using the linked submission's submitter when a legacy author ID is missing. It also checks the normalized Google login and authenticated email. Migration 0004 and vote recounts exclude the stored owner and matching `google:` keys. They retain the votes for audit and rebuild cached counts and sums. Feed, detail, ranking and administrator averages all use those caches. The current user's own author vote is hidden. Publishing an update retains the recipe ID and saves and recounts ratings if owner information changes.
+
+JWT mode uses the configured verified user claim and optional email. Historical votes contain only user IDs. A previously unrelated opaque subject cannot be linked retrospectively by email alone. SQLite's built-in case folding covers ASCII. Staging's unverified login header is caller-controlled. Anyone who changes it can impersonate another identity, evade self-vote prevention or manipulate that identity's vote. Do not enable this mode for production.
+
+#### Staging rollout and recovery for migration 0004
+
+For a later authorized rollout, run `npm ci`, `npm run check` and `npm run validate:staging`. Verify the account and staging database binding, record the current Worker version and staging variables, and take a D1 export or record a recovery bookmark. Pause rating writes and publication decisions during the transition.
+
+1. Run `npx wrangler d1 migrations list yourbar-community-staging --env staging --remote`. Confirm only the reviewed 0004 migration is pending on the Phase 3 database. The apply command runs **all** pending migrations.
+2. Run `npm run migrate:staging`. Verify counts and sums with a sample of known historical votes. Recalculating is idempotent and does not remove rows.
+3. Run `npm run deploy:staging` if checked-in variables match the recorded settings. Otherwise use `npx wrangler deploy --env staging` with the same explicit variable overrides as the previous staging release, including any AI flags and image origin.
+4. Before reopening writes, check feed, detail, top-rated order and admin ratings. Use dedicated test recipes and independent reader identities for any authorized write checks.
+
+For rollback, pause writes again and restore the recorded staging Worker version and variables. The schema is unchanged. Prefer a forward fix keeping 0004 totals because the old Worker accepts self-votes and includes them in later recounts. If reverting to the previous counting policy, rebuild both caches from all retained votes in a reviewed follow-up migration. Do not remove D1 migration history. Use database recovery only for data damage after accounting for intervening writes.
+
 Follow-up filters not yet implemented: `minAverageRating` / `ratingBuckets`.
 
 ### Community moderation UI

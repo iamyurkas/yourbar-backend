@@ -66,8 +66,15 @@ class MemoryD1 {
       this.saves.delete(key);
     } else if (sql.startsWith('UPDATE community_recipes SET save_count = (SELECT COUNT(*)')) {
       const [recipeId, updatedAt, targetId] = v; const row = this.recipes.get(targetId); row.save_count = [...this.saves.values()].filter((save) => save.recipeId === recipeId).length; row.updated_at = updatedAt;
-    } else if (sql.startsWith('UPDATE community_recipes SET rating_count = (SELECT COUNT(*)')) {
-      const [countRecipeId, sumRecipeId, updatedAt, targetId] = v; const row = this.recipes.get(targetId); const ratings = [...this.ratings.values()].filter((rating) => rating.recipeId === countRecipeId && rating.recipeId === sumRecipeId); row.rating_count = ratings.length; row.rating_sum = ratings.reduce((sum, rating) => sum + rating.rating, 0); row.updated_at = updatedAt;
+    } else if (sql.startsWith('UPDATE community_recipes AS r SET (rating_count, rating_sum)')) {
+      const [updatedAt, targetId] = v;
+      const row = this.recipes.get(targetId);
+      const owner = row.author_user_id || this.submissions.get(row.submission_id)?.submitter_user_id;
+      const ratings = [...this.ratings.values()].filter(r => r.recipeId === targetId && r.userId !== owner &&
+        r.userId.trim().toLowerCase() !== 'google:' + row.author_google_login.trim().toLowerCase());
+      row.rating_count = ratings.length;
+      row.rating_sum = ratings.reduce((sum, r) => sum + r.rating, 0);
+      row.updated_at = updatedAt;
     } else if (sql.startsWith('INSERT INTO community_recipe_ratings')) {
       const [recipeId, userId, rating, createdAt, updatedAt] = v; const key = `${recipeId}:${userId}`; const old = this.ratings.get(key); const row = this.recipes.get(recipeId);
       this.ratings.set(key, { recipeId, userId, rating, createdAt: old?.createdAt ?? createdAt, updatedAt });
