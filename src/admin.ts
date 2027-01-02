@@ -1,3 +1,4 @@
+import { comparisonScript } from "./admin-comparison.js";
 const ADMIN_TITLE = "YourBar Community Moderation";
 
 function adminStyles(): string {
@@ -55,7 +56,7 @@ function adminStyles(): string {
     .dialog-head { position:sticky; top:0; z-index:2; padding:18px 22px; border-bottom:1px solid var(--line); background:rgba(255,255,255,.95); display:flex; align-items:center; justify-content:space-between; gap:16px; }
     .dialog-head strong { font-family:Georgia,"Times New Roman",serif; font-size:22px; }
     .close { width:36px; height:36px; border:1px solid var(--line); border-radius:50%; background:#fff; color:var(--ink); font-size:19px; }
-    .detail { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(280px,.8fr); }
+    .detail { display:grid; }
     .detail-main { min-width:0; padding:25px; border-right:1px solid var(--line); }
     .detail-side { padding:25px; background:#fafcfb; }
     .hero { position:relative; width:100%; height:clamp(230px,42vw,420px); margin-bottom:24px; border-radius:14px; overflow:hidden; background:#fff; display:grid; place-items:center; color:#6f8778; font-size:48px; }
@@ -84,17 +85,14 @@ function adminStyles(): string {
     .tags { display:flex; flex-wrap:wrap; gap:6px; }
     .tag { padding:5px 8px; border-radius:999px; background:var(--brand-soft); color:var(--brand); font-size:11px; font-weight:750; }
     .change-banner { margin:0 0 20px; padding:14px 16px; border:1px solid #e6cf9d; border-radius:12px; background:#fff8e8; color:#6f4b12; font-size:13px; line-height:1.5; }
-    .change-list { display:grid; gap:10px; margin-top:12px; }
     .change { padding:12px; border:1px solid var(--line); border-radius:10px; background:#fff; }
-    .change strong { display:block; margin-bottom:7px; color:var(--ink); font-size:12px; }
     .change-values { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
     .change-value { min-width:0; padding:8px; border-radius:7px; background:#f5f7f6; color:#536159; font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
-    .change-value.new { background:var(--brand-soft); color:var(--brand-dark); }
     label { display:block; margin:24px 0 8px; font-size:12px; font-weight:800; }
     textarea { width:100%; min-height:94px; resize:vertical; padding:11px 12px; border:1px solid #cbd6cf; border-radius:10px; background:#fff; color:var(--ink); line-height:1.5; }
     textarea:focus { outline:3px solid rgba(33,92,61,.12); border-color:var(--brand); }
     .reason-wrap[hidden] { display:none; }
-    .actions { position:sticky; bottom:0; margin:24px -25px -25px; padding:17px 25px; border-top:1px solid var(--line); background:rgba(250,252,251,.97); display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .actions { border-top:1px solid var(--line); background:rgba(250,252,251,.97); display:flex; justify-content:flex-end; gap:10px; }
     .actions button { border:0; border-radius:10px; padding:12px 14px; font-weight:850; }
     .reject { background:var(--danger-soft); color:var(--danger); }
     .approve { background:var(--brand); color:#fff; }
@@ -124,7 +122,72 @@ function adminStyles(): string {
     #assessment summary {cursor:pointer;margin:12px 0}
     #assessment .fact {margin:8px 0}
     #feedback {padding-top:8px}
-    @media (max-width:780px) { .shell{display:block}.sidebar{position:static;height:auto;padding:18px}.brand{margin-bottom:18px}.nav-label,.sidebar-foot{display:none}.nav{grid-template-columns:repeat(3,1fr)}.nav button{padding:10px 8px;font-size:12px}.nav button span:first-child{overflow:hidden;text-overflow:ellipsis}.count{display:none}main{padding:24px 16px 45px}.topbar{align-items:center}.subtitle{display:none}.detail{display:block}.detail-main{border-right:0;border-bottom:1px solid var(--line)}.dialog-head{padding:15px 17px}.detail-main,.detail-side{padding:18px}.actions{margin:22px -18px -18px;padding:15px 18px}.grid{grid-template-columns:1fr}}`;
+    @media (max-width:780px) { .shell{display:block}.sidebar{position:static;height:auto;padding:18px}.brand{margin-bottom:18px}.nav-label,.sidebar-foot{display:none}.nav{grid-template-columns:repeat(3,1fr)}.nav button{padding:10px 8px;font-size:12px}.nav button span:first-child{overflow:hidden;text-overflow:ellipsis}.count{display:none}main{padding:24px 16px 45px}.topbar{align-items:center}.subtitle{display:none}.detail{display:block}.detail-main{border-right:0;border-bottom:1px solid var(--line)}.dialog-head{padding:15px 17px}.detail-main,.detail-side{padding:18px}.grid{grid-template-columns:1fr}}
+    #review-dialog[open]{width:min(1180px,calc(100% - 24px));max-height:calc(100dvh - 24px);display:flex;flex-direction:column;overflow:hidden}
+    .dialog-head strong{overflow-wrap:anywhere;max-height:3em;overflow:auto}
+    .dialog-head,.actions{flex:none}
+    .close{flex:none}
+    .dialog-head .chip{margin-left:auto;border:0;flex-shrink:0;min-height:36px}
+    .dialog-head .chip:focus-visible{outline:2px solid currentColor}
+    .detail:focus-visible{outline:2px solid var(--brand);outline-offset:-3px}
+    #dialog-content{min-height:0;display:flex;flex-direction:column}
+    #dialog-content>.change-banner{margin:0;flex:none}
+    .detail{grid-template-columns:minmax(0,1fr) minmax(310px,32%);overflow:auto;overscroll-behavior:contain}
+    .detail-main,.detail-side{min-width:0;padding:20px}
+    .detail-side{font-size:14px}
+    .detail-side h3{margin:0}
+    .detail-side label{margin:14px 0 6px}
+    .detail-side textarea{min-height:70px}
+    .detail-side .facts{grid-template-columns:1fr 1fr;gap:10px}
+    .detail-side .fact{min-width:0}
+    .fact span,.change-value b{color:#526158}
+    .detail summary{cursor:pointer;font-weight:700;padding:10px 0}
+    #assessment{margin-bottom:12px;padding-bottom:6px}
+    #assessment summary{margin:0}
+    .danger-menu{color:#913232;margin-top:12px;border-top:1px solid var(--line)}
+    .danger-menu button{margin:0}
+    #dialog-content .actions{padding:12px 20px}
+    .actions button{min-width:155px}
+    .comparison h2{font-size:26px;margin-bottom:18px}
+    .change{margin-bottom:12px}
+    .change h3{margin:0 0 10px;font-size:15px;line-height:1.65}
+    .change h3 span{display:inline-block;font-size:12px;margin-right:10px;padding:2px 8px;border-radius:6px;color:#724702;background:#fff0cf}
+    .Added h3 span{color:#145431;background:#def4e6}
+    .Removed h3 span{color:#922220;background:#ffe1df}
+    .change-values{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .change-value{font-size:14px;line-height:1.55;color:var(--ink);padding:12px}
+    .change-value b{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
+    .change-value:last-child{background:#edf5ef}
+    mark{background:#ffe4a6;color:#442f0b}
+    .preview{height:clamp(165px,32vh,340px);display:grid;place-items:center;background:white;border-radius:8px;text-align:center;color:#536159}
+    .zoom{position:absolute;inset:0;border:0;background:white;cursor:zoom-in;padding:0;border-radius:8px}
+    .zoom:focus-visible{outline:3px solid var(--brand);outline-offset:-3px}
+    .preview{position:relative}
+    .hero>span{font-size:18px}
+    .zoom img,.stage img{width:100%;height:100%;object-fit:contain;display:block;border-radius:8px}
+    .preview .zoom:after,.hero .zoom:after{content:'⤢ Enlarge';position:absolute;right:8px;bottom:8px;padding:6px 9px;background:#153e2aeb;color:white;border-radius:7px;font-size:13px}
+    .lightbox{width:min(1080px,94vw)}
+    .stage{height:calc(90dvh - 165px);background:#11251a}
+    .lightbox .tools{justify-content:center}
+    .full{border-top:1px solid var(--line);color:var(--brand)}
+    .full-recipe{color:var(--ink)}
+    .full-recipe .ingredient{flex-wrap:wrap}
+    .ingredient-content{max-width:100%;flex:1 1 160px}
+    .ingredient .ingredient .ingredient{display:block}
+    .ingredient .ingredient .ingredient .ingredient-content{display:block}
+    @media(max-width:780px){
+      #review-dialog[open]{width:100%;max-width:100%;max-height:100dvh;border-radius:12px}
+      .detail-main,.detail-side{padding:14px}
+      .comparison h2{font-size:22px}
+      .change{padding:9px}
+      .change-value{padding:8px}
+      .change-values:has(.preview){grid-template-columns:1fr}
+      .preview{height:clamp(135px,21dvh,230px)}
+      #dialog-content .actions{padding:10px 12px max(10px,env(safe-area-inset-bottom))}
+      .actions button{min-width:0;flex:1;font-size:14px;padding:12px 5px}
+      .dialog-head strong{font-size:19px}
+    }
+`;
 }
 
 function dashboardScript() {
@@ -168,13 +231,21 @@ function dashboardScript() {
     }
     function imageBox(recipe,className,a=state.selected.aiModeration){
       const box=node('div',{class:className});
-      const fallback=()=>box.replaceChildren(node('span',{text:'🍸',title:recipe.imageUrl?'Image unavailable':'No photo'}));
+      const fallback=()=>box.replaceChildren(node('span',{text:(className==='preview'||(className==='hero'&&recipe.imageUrl))?'Photograph unavailable':'🍸',title:recipe.imageUrl?'Image unavailable':'No photo'}));
       const url=recipe.imageUrl;
       if(typeof url!=='string'||!/^https:\/\/[a-z0-9.-]+\/images\/[a-f0-9]{64}\.(jpg|png|webp)$/.test(url)||
         !(url.startsWith(location.origin+'/images/')||(config.allowProductionPhotos&&url.startsWith('https://api.yourbar.app/images/')))){fallback();return box;}
-      const show=()=>box.replaceChildren(node('img',{src:url,alt:recipe.name||'',loading:'lazy',referrerpolicy:'no-referrer',onerror:fallback}));
-      if(a.imageStatus==='clear'&&!a.flagged)show();
-      else box.append(node('button',{class:'reveal',text:className==='ingredient-image'?'Reveal':'⚠ Reveal hidden photo',title:'Sensitive or unchecked photo','aria-label':'Reveal sensitive or unchecked photo',onclick:show}));
+      const show=()=>{
+        const image=node('img',{src:url,alt:recipe.name||'Photograph',loading:'lazy',referrerpolicy:'no-referrer',onerror:fallback});
+        if(className==='card-image'){box.replaceChildren(image);return;}
+        const zoom=node('button',{class:'zoom','aria-label':'Enlarge '+image.alt,onclick:()=>enlarge(zoom)},[image]);
+        const focused=box.contains(document.activeElement);
+        box.replaceChildren(zoom);
+        if(focused)zoom.focus();
+      };
+      if(a?.imageStatus==='clear'&&!a.flagged)show();
+      else box.append(node('button',{class:'reveal',text:className==='ingredient-image'?'Reveal':a?'⚠ Reveal hidden photo':'Reveal published photo',
+        title:'Sensitive or unchecked photo','aria-label':'Reveal sensitive or unchecked photo · '+recipe.name,onclick:show}));
       return box;
     }
     const chosen=new Set();
@@ -251,13 +322,18 @@ function dashboardScript() {
     }
     function assessment(item){
       const a=item.aiModeration;
-      const section=node('section',{id:'assessment'},[node('h3',{text:'AI moderation'}),indicators(a),
+      const section=node('section',{id:'assessment',tabindex:'-1'},[node('h3',{text:'AI moderation'}),indicators(a),
         fact('Current findings',a.currentFlagged?a.categories.join(', ')||'Flagged':'None recorded'),
         fact('Historical findings',a.historicalFindings.map(f=>f.item+' · '+f.category+' (attempt '+f.attempt+')').join(', ')||'None recorded'),
-        fact('Review reasons',a.reviewReasons.map(label).join(' · ')||'None'),
+        fact('Review reasons',a.reviewReasons.map(label).join(' · ')||'None')]);
+      const technical=node('details',{class:'technical'},[node('summary',{text:'Technical details'}),
         fact('Provider / model',[a.provider,a.model].filter(Boolean).join(' / ')),
         fact('Last screening',date(a.completedAt||a.updatedAt)),fact('Attempts',String(a.attempt||0)),
-        fact('Retry',label(a.retryAction)+(a.retryAfter?' · '+date(a.retryAfter):''))]);
+        fact('Recipe ID',item.publishedRecipe?.id||item.targetRecipeId),fact('Checksum',item.recipeChecksum),
+        item.publishedRecipe?fact('Published checksum',item.publishedRecipe.recipeChecksum):null,
+        item.publishedRecipe?fact('Overall rating',ratingText(item.publishedRecipe)):null,
+        fact('Submission type',item.submissionType==='update'?'Recipe update':'New recipe'),fact('Status',item.status)]);
+      if(a.retryAction!=='none'&&a.retryAction!=='retry')section.append(fact('Retry',label(a.retryAction)+(a.retryAfter?' · '+date(a.retryAfter):'')));
       if(a.errorCode&&!a.reviewReasons.includes(a.errorCode))section.append(fact('Error',label(a.errorCode)));
       if(a.hasVideo){
         section.append(node('p',{text:'Approval publishes the entire recipe including this video link.'}));
@@ -266,10 +342,11 @@ function dashboardScript() {
       }
       const scores=node('details',{},[node('summary',{text:'Category scores · model signals, not probabilities'})]);
       for(const c of a.checks)scores.append(fact(c.item,c.error?label(c.error):Object.entries(c.verdict?.scores||{}).map(([k,v])=>k+' '+v).join(' · ')));
-      if(a.checks.length)section.append(scores);
-      if(item.status==='pending'){
+      if(a.checks.length)technical.append(scores);
+      section.append(technical);
+      if(item.status==='pending'&&a.canRetry&&a.retryAction==='retry'&&!a.screeningActive&&
+        (a.attemptStatus!=='processing'||a.stale)&&!(Date.parse(a.retryAfter)>Date.now())){
         const button=node('button',{class:'review',text:a.attempt?'Retry screening':'Run screening',onclick:()=>screenItem(item,button)});
-        button.disabled=a.screeningActive||!a.canRetry||a.retryAction!=='retry'||(a.attemptStatus==='processing'&&!a.stale)||Date.parse(a.retryAfter)>Date.now();
         section.append(button,node('div',{id:'feedback',role:'status'}));
       }
       return section;
@@ -284,7 +361,10 @@ function dashboardScript() {
       }
       if(notes)$('#moderator-notes').value=notes;
       if(reason&&$('#rejection-reason'))$('#rejection-reason').value=reason;
-      if(message)$('#dialog-content').prepend(node('p',{role:'alert',class:'change-banner',text:message}));
+      if(message){
+        const alert=node('p',{role:'alert',tabindex:'-1',class:'change-banner',text:message});
+        $('#dialog-content').prepend(alert);alert.focus();
+      }
     }
     async function refreshConflict(seq,path){
       try{
@@ -327,6 +407,8 @@ function dashboardScript() {
     }
     async function openSubmission(id){
       const seq=++detailId;
+      $('.dialog-head .chip')?.remove();
+      $('#dialog-title').textContent='Recipe review';
       dialog.showModal();$('#dialog-content').replaceChildren(node('div',{class:'loading',text:'Loading recipe…'}));
       try{
         const item=await request(api+'/'+encodeURIComponent(id));
@@ -344,42 +426,9 @@ function adminScript(): string {
     const escapeText=(value)=>value==null?'':String(value);
     const date=(value)=>value?new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(value)):'—';
     const recipeMethod=(r)=>r.methodName||(typeof r.method==='object'&&!Array.isArray(r.method)?r.method.name:Array.isArray(r.method)?r.method.join(', '):r.method)||'Not specified';
-    const glass=(r)=>r.glasswareName||r.glassware||'Not specified';
-    const tagName=(tag)=>typeof tag==='string'?tag:tag.name;
     const comparable=(value)=>JSON.stringify(value??null);
-    const summary=(value)=>{if(Array.isArray(value))return value.map(item=>typeof item==='object'?(item.name||JSON.stringify(item)):item).join(', ');if(value&&typeof value==='object')return value.name||JSON.stringify(value);return value==null||value===''?'—':String(value);};
     const ratingText=(recipe)=>recipe&&Number(recipe.ratingCount)>0?(Number(recipe.averageRating||0).toFixed(1).replace(/\.0$/,'')+' ★ ('+recipe.ratingCount+' rating'+(recipe.ratingCount===1?'':'s')+')'):'No ratings yet';
-    function recipeChanges(before,after){
-      const changes=[];
-      const add=(label,oldValue,newValue)=>{
-        if(comparable(oldValue)===comparable(newValue))return;
-        let left=summary(oldValue),right=summary(newValue);
-        if(left===right){left=comparable(oldValue);right=comparable(newValue);}
-        changes.push({label,before:left,after:right});
-      };
-      for(const key of new Set([...Object.keys(before),...Object.keys(after)])){
-        if(key==='ingredients')continue;
-        const title=key==='imageUrl'?'Photograph':key==='video'?'Video link':key.replace(/([A-Z])/g,' $1').replace(/^./,c=>c.toUpperCase());
-        add(title,before[key],after[key]);
-      }
-      const remaining=[...before.ingredients];
-      const amount=i=>[i.amount,i.unitName||i.unit].filter(v=>v!=null).join(' ');
-      const describe=i=>[i.name,amount(i),i.imageUrl].filter(Boolean).join(' · ');
-      for(const next of after.ingredients){
-        const index=remaining.findIndex(i=>i.id&&next.id?i.id===next.id:i.name===next.name);
-        if(index<0){add('Added ingredient',null,describe(next));continue;}
-        const old=remaining.splice(index,1)[0];
-        const count=changes.length;
-        add('Ingredient name',old.name,next.name);
-        add(next.name+' · quantity',amount(old),amount(next));
-        add(next.name+' · photograph',old.imageUrl,next.imageUrl);
-        if(count===changes.length)add(next.name+' · details',old,next);
-      }
-      for(const old of remaining)add('Removed ingredient',describe(old),null);
-      if(!changes.length)add('Ingredient order',before.ingredients,after.ingredients);
-      return changes;
-    }
-    function changePanel(item){if(item.submissionType!=='update'||!item.publishedRecipe)return null;const changes=recipeChanges(item.publishedRecipe.recipe,item.recipe);const panel=node('div',{class:'change-banner'},[node('strong',{text:'Update to an existing recipe'}),document.createTextNode(changes.length?' Review the fields changed since the currently published version.':' The submitted recipe matches the currently published version.')]);if(changes.length){const list=node('div',{class:'change-list'});for(const change of changes)list.append(node('div',{class:'change'},[node('strong',{text:change.label}),node('div',{class:'change-values'},[node('div',{class:'change-value',text:'Published: '+change.before}),node('div',{class:'change-value new',text:'Submitted: '+change.after})])]));panel.append(list);}return panel;}
+    ${comparisonScript()}
     function node(tag,attrs={},children=[]){const el=document.createElement(tag);for(const [key,value] of Object.entries(attrs)){if(key==='class')el.className=value;else if(key==='text')el.textContent=escapeText(value);else if(key.startsWith('on'))el.addEventListener(key.slice(2),value);else if(value!=null)el.setAttribute(key,String(value));}for(const child of [].concat(children))if(child)el.append(child);return el;}
     function inlineMarkup(value){const fragment=document.createDocumentFragment();const text=escapeText(value);const pattern=/\\*\\*([^*\\n]+)\\*\\*|\\*([^*\\n]+)\\*/g;let offset=0;for(const match of text.matchAll(pattern)){if(match.index>offset)fragment.append(document.createTextNode(text.slice(offset,match.index)));fragment.append(node(match[1]!==undefined?'strong':'em',{text:match[1]??match[2]}));offset=match.index+match[0].length;}if(offset<text.length)fragment.append(document.createTextNode(text.slice(offset)));return fragment;}
     function formattedNode(tag,attrs,value){return node(tag,attrs,[inlineMarkup(value)]);}
@@ -392,13 +441,76 @@ function adminScript(): string {
     function fact(label,value){return node('div',{class:'fact'},[node('span',{text:label}),node('strong',{text:value||'—'})]);}
     function instructionItems(value){const values=Array.isArray(value)?value:String(value||'').split(/\\r?\\n/).filter(Boolean);return values.length?values:['No instructions provided'];}
 ${dashboardScript()}
-    function renderDetail(item){const r=item.recipe||{};document.querySelector('#dialog-title').textContent=(item.submissionType==='update'?'Recipe update: ':'')+(r.name||'Recipe review');const main=node('div',{class:'detail-main'});const changes=changePanel(item);if(changes)main.append(changes);main.append(imageBox(r,'hero'),node('h2',{text:r.name||'Untitled recipe'}),formattedNode('p',{class:'description'},r.description||'No description provided.'));const ingredients=node('div',{class:'section'},[node('h3',{text:'Ingredients'})]);for(const ingredient of r.ingredients||[]){const details=ingredient.note||ingredient.description;const info=node('div',{class:'ingredient-info'},[node('div',{class:'ingredient-name',text:ingredient.name}),details?formattedNode('small',{},details):null]);const content=node('div',{class:'ingredient-content'},[imageBox(ingredient,'ingredient-image'),info]);const amount=[ingredient.amount,ingredient.unitName||ingredient.unit].filter(v=>v!==undefined&&v!=='').join(' ');ingredients.append(node('div',{class:'ingredient'},[content,node('div',{class:'amount',text:amount||'—'})]));}main.append(ingredients);const steps=node('ol',{class:'instructions'});for(const step of instructionItems(r.instructions))steps.append(formattedNode('li',{},step));main.append(node('div',{class:'section'},[node('h3',{text:'Instructions'}),steps]));if(r.garnish)main.append(node('div',{class:'section'},[node('h3',{text:'Garnish'}),formattedNode('p',{class:'description'},r.garnish)]));
-      const side=node('aside',{class:'detail-side'});const facts=node('div',{class:'facts'},[fact('Submission type',item.submissionType==='update'?'Recipe update':'New recipe'),fact('Author',item.googleLogin),fact('Submitted',date(item.createdAt)),fact('Status',item.status),item.publishedRecipe?fact('Publication',item.publishedRecipe.status):null,item.publishedRecipe?fact('Recipe ID',item.publishedRecipe.id):(item.targetRecipeId?fact('Recipe ID',item.targetRecipeId):null),item.publishedRecipe?fact('Overall rating',ratingText(item.publishedRecipe)):null,fact('Method',recipeMethod(r)),fact('Glassware',glass(r)),fact('Servings',r.servings),fact('Checksum',item.recipeChecksum)]);side.append(assessment(item),facts);const tags=(r.tags||[]).map(tagName).filter(Boolean);if(tags.length)side.append(node('div',{class:'section'},[node('h3',{text:'Tags'}),node('div',{class:'tags'},tags.map(tag=>node('span',{class:'tag',text:tag})))]));if(item.reviewedAt)side.append(node('div',{class:'section'},[node('h3',{text:'Review record'}),fact('Reviewed',date(item.reviewedAt)),fact('Reviewed by',item.reviewedBy),item.rejectionReason?fact('Rejection reason',item.rejectionReason):null]));
-      if(item.status==='pending'){side.append(node('label',{for:'moderator-notes',text:'Moderator notes'}),node('textarea',{id:'moderator-notes',maxlength:'2000',placeholder:'Optional internal context…'}));const reason=node('div',{class:'reason-wrap',id:'reason-wrap',hidden:''},[node('label',{for:'rejection-reason',text:'Reason for rejection (optional)'}),node('textarea',{id:'rejection-reason',maxlength:'2000',placeholder:'Optionally explain what should be corrected…'})]);side.append(reason);const actions=node('div',{class:'actions'},[node('button',{class:'reject',type:'button',text:'Reject',onclick:showReject}),node('button',{class:'approve',type:'button',text:'Approve',disabled:item.aiModeration.screeningActive||!item.reviewVersion?'':null,onclick:()=>moderate('approve')})]);side.append(actions);}
-      if(item.publishedRecipe?.status==='published')side.append(node('button',{class:'delete-published',type:'button',text:'Delete published recipe',onclick:()=>deletePublished(item.publishedRecipe.id)}));
-      if(item.status==='rejected')side.append(node('button',{class:'delete-rejected',type:'button',text:'Permanently delete rejected recipe',onclick:()=>deleteRejected(item.id)}));
-      document.querySelector('#dialog-content').replaceChildren(node('div',{class:'detail'},[main,side]));}
-    function showReject(){const wrap=document.querySelector('#reason-wrap');wrap.hidden=false;const actions=document.querySelector('.actions');actions.replaceChildren(node('button',{class:'confirm-reject',type:'button',text:'Confirm rejection',onclick:()=>moderate('reject')}),node('button',{class:'approve',type:'button',text:'Cancel',onclick:()=>refreshDetail(state.selected)}));document.querySelector('#rejection-reason').focus();}
+    function fullRecipe(r){
+      const body=node('div',{class:'full-recipe'},[imageBox(r,'hero'),node('h2',{text:r.name||'Untitled recipe'}),
+        formattedNode('p',{class:'description'},r.description||'No description provided.')]);
+      function ingredientRow(ingredient,reference=false){
+        const info=node('div',{class:'ingredient-info'},[node('div',{class:'ingredient-name',text:ingredient.name||ingredient.id})]);
+        for(const [key,value] of Object.entries(ingredient)){
+          if(reference&&!['description','tags'].includes(key))continue;
+          if(['id','name','amount','unit','unitName','unitId','imageUrl'].includes(key))continue;
+          if(Array.isArray(value)&&['substitutes','baseIngredientId','styleIngredientId'].includes(key)){
+            info.append(node('small',{text:fieldName(key)}),...value.map(v=>ingredientRow(v,key!=='substitutes')));
+          }else info.append(formattedNode('small',{},fieldName(key)+' · '+readable(value)));
+        }
+        return node('div',{class:'ingredient'},[node('div',{class:'ingredient-content'},[
+          imageBox(ingredient,'ingredient-image'),info]),node('div',{class:'amount',text:quantity(ingredient)||'—'})]);
+      }
+      body.append(node('div',{class:'section'},[node('h3',{text:'Ingredients'}),...r.ingredients.map(i=>ingredientRow(i))]));
+      const steps=node('ol',{class:'instructions'});
+      for(const step of instructionItems(r.instructions))steps.append(formattedNode('li',{},step));
+      body.append(node('div',{class:'section'},[node('h3',{text:'Instructions'}),steps]));
+      for(const [key,value] of Object.entries(r)){
+        if(['name','description','ingredients','instructions','imageUrl'].includes(key))continue;
+        body.append(fact(fieldName(key),readable(value)));
+      }
+      return body;
+    }
+    function renderDetail(item){
+      const r=item.recipe,update=item.submissionType==='update';
+      $('.lightbox')?.close();
+      $('#dialog-title').textContent=r.name||'Recipe review';
+      $('.dialog-head .chip')?.remove();
+      const a=item.aiModeration;
+      if(a.flagged||a.hasVideo||a.errorCode){
+        $('#dialog-close').before(node('button',{class:'chip '+(a.flagged?'flagged':'incomplete'),
+          text:a.flagged?'⚠ Safety findings':a.hasVideo?'Video review':'Check screening',
+          onclick:()=>{const panel=$('#assessment');panel.scrollIntoView({block:'start'});panel.focus({preventScroll:true});}}));
+      }
+      const main=node('div',{class:'detail-main'});
+      if(update&&item.publishedRecipe?.recipe){
+        const full=node('details',{class:'full'},[node('summary',{text:'Show full recipe'})]);
+        full.ontoggle=()=>{if(full.open&&!full.querySelector('.full-recipe'))full.append(fullRecipe(r));};
+        main.append(changePanel(item),full);
+      }else main.append(fullRecipe(r));
+      const side=node('aside',{class:'detail-side'},[assessment(item),
+        node('div',{class:'facts'},[fact('Author',item.googleLogin),fact('Submitted',date(item.createdAt))])]);
+      if(item.reviewedAt)side.append(node('div',{class:'section'},[node('h3',{text:'Review record'}),
+        fact('Status',item.status),fact('Reviewed',date(item.reviewedAt)),fact('Reviewed by',item.reviewedBy),
+        item.moderatorNotes?fact('Moderator notes',item.moderatorNotes):null,
+        item.rejectionReason?fact('Rejection reason',item.rejectionReason):null]));
+      const detail=node('div',{class:'detail',tabindex:'0','aria-label':'Review contents'},[main,side]);
+      const container=$('#dialog-content');
+      container.replaceChildren(detail);
+      if(item.status==='pending'){
+        side.append(node('label',{for:'moderator-notes',text:'Moderator notes'}),
+          node('textarea',{id:'moderator-notes',maxlength:'2000',placeholder:'Optional internal context…'}),
+          node('div',{class:'reason-wrap',id:'reason-wrap',hidden:''},[
+            node('label',{for:'rejection-reason',text:'Reason for rejection (optional)'}),
+            node('textarea',{id:'rejection-reason',maxlength:'2000',placeholder:'Optionally explain what should be corrected…'})]));
+        const actions=node('footer',{class:'actions'},[
+          node('button',{class:'reject',text:update?'Reject update':'Reject',onclick:showReject}),
+          node('button',{class:'approve',text:update?'Approve update':'Approve',
+            disabled:item.aiModeration.screeningActive||!item.reviewVersion?'':null,onclick:()=>moderate('approve')})]);
+        container.append(actions);
+      }
+      if(item.publishedRecipe?.status==='published')side.append(node('details',{class:'danger-menu'},[
+        node('summary',{text:'Destructive actions'}),
+        node('p',{text:'Deleting removes the published recipe from the feed. Rejecting an update keeps it published.'}),
+        node('button',{class:'delete-published',text:'Delete published recipe',onclick:()=>deletePublished(item.publishedRecipe.id)})]));
+      if(item.status==='rejected')side.append(node('button',{class:'delete-rejected',text:'Permanently delete rejected recipe',onclick:()=>deleteRejected(item.id)}));
+    }
+    function showReject(){const wrap=document.querySelector('#reason-wrap');wrap.hidden=false;const actions=document.querySelector('.actions');actions.replaceChildren(node('button',{class:'confirm-reject',type:'button',text:state.selected.submissionType==='update'?'Reject update and keep published recipe':'Confirm rejection',onclick:()=>moderate('reject')}),node('button',{class:'approve',type:'button',text:'Cancel',onclick:()=>refreshDetail(state.selected)}));document.querySelector('#rejection-reason').focus();}
     async function moderate(action){
       const item=state.selected,seq=detailId,path=api+'/'+encodeURIComponent(item.id);
       const decision={action,moderatorNotes:$('#moderator-notes')?.value.trim()||undefined,
@@ -425,7 +537,7 @@ ${dashboardScript()}
         for(const button of controls)button.disabled=false;
       }
     }
-    async function deletePublished(recipeId){if(!confirm('Delete this published recipe? It will disappear from the public feed and any pending updates will be rejected.'))return;const button=document.querySelector('.delete-published');if(button)button.disabled=true;try{await request('/api/admin/community/recipes/'+encodeURIComponent(recipeId),{method:'DELETE'});dialog.close();toast('Published recipe deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
+    async function deletePublished(recipeId){if(!confirm('Delete published recipe “'+state.selected.publishedRecipe.recipe.name+'”? This removes it from the public feed and rejects any pending updates. To keep it published, cancel and reject only the update.'))return;const button=document.querySelector('.delete-published');if(button)button.disabled=true;try{await request('/api/admin/community/recipes/'+encodeURIComponent(recipeId),{method:'DELETE'});dialog.close();toast('Published recipe deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
     async function deleteRejected(submissionId){if(!confirm('Permanently delete this rejected recipe? This removes its submission and moderation record and cannot be undone.'))return;const button=document.querySelector('.delete-rejected');if(button)button.disabled=true;try{await request('/api/admin/community/submissions/'+encodeURIComponent(submissionId),{method:'DELETE'});dialog.close();toast('Rejected recipe permanently deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
     document.querySelectorAll('[data-status]').forEach(button=>button.addEventListener('click',()=>{state.status=button.dataset.status;document.querySelectorAll('[data-status]').forEach(item=>item.classList.toggle('active',item===button));document.querySelector('#page-title').textContent=button.dataset.label;$('#pending-tools').hidden=state.status!=='pending';reset();}));
     for(const [value,text] of Object.entries(labels))$('#filter').append(node('option',{value,text:value==='all'?'All pending':text}));
