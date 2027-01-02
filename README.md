@@ -616,6 +616,7 @@ Counts overlap. Review hidden photos explicitly. Only canonical local image path
 
 #### Administrator API and testing
 
+- For manual approval, fetch `GET /api/admin/community/submissions/:id` and send the returned top-level `reviewVersion` with `action: "approve"` in the PATCH request. If `aiModeration.flagged` is true, explicitly confirm the override and send that version again as `acknowledgedReviewVersion`. Active screening blocks approval. A changed review, missing acknowledgement or lost decision race returns HTTP 409. Reload the detail and decide again. Never automatically resubmit a decision.
 - Add `dashboard=1` to `GET /api/admin/community/submissions` for `counts` and paginated results. Pass `q` (up to 200 characters), `sort=newest|oldest|safety`, and `filter=all|clear|flagged|historical|incomplete|pending|processing|error|video|create|update`. Here `pending` as a filter means not screened. Reuse cursors only with the same parameters.
 - Send `POST /api/admin/community/submissions/bulk-approve` with `{"items":[{"id":"…","recipeChecksum":"…","approvalVersion":"…"}]}`. Use the current `aiModeration.approvalVersion` from the admin response. Each item is checked against fresh state and published in its own D1 batch. Inspect each entry in `results` for `id`, `approved` and optional `reason`.
 - Run `npm ci` and `npm run check` with Node 24. For an optional offline browser check, install Python Playwright and Chromium, then run `python test/dashboard-browser.py` after the build. Pass an existing screenshot directory as the first argument to capture both layouts. Browser traffic is intercepted and the provider tests use mocks.
@@ -763,8 +764,8 @@ npx wrangler deploy --env staging --var "COMMUNITY_AI_MODERATION_ENABLED:true" -
 ```
 
 Both environments default to `COMMUNITY_AI_MODERATION_ENABLED="false"`
-and `COMMUNITY_AI_MODERATION_DRY_RUN="true"`. Disabled Workers skip the AI
-table and provider entirely and need no key. Dry run stores and exposes
+and `COMMUNITY_AI_MODERATION_DRY_RUN="true"`. Disabled Workers skip provider calls and need no key. Manual review still checks
+for stored findings and active attempts when the AI table exists. Dry run stores and exposes
 results to admins. Setting dry run to false only changes the recorded mode.
 
 Development clients testing staging moderation should upload photos to

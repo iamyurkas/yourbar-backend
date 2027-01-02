@@ -1,5 +1,5 @@
 import { dashboardPage, dashboardQuery } from "./dashboard.js";
-import { retry, schedule, summaries, type Background } from "./moderation-jobs.js";
+import { manualReview, retry, schedule, summaries, type Background } from "./moderation-jobs.js";
 import { model, policy, type ModerationEnv } from "./moderation.js";
 import { AuthError, getOptionalUser, requireAdmin, requireUser, type AuthEnv, type AuthenticatedUser } from "./auth.js";
 import type { D1Database } from "./d1.js";
@@ -285,8 +285,8 @@ async function getSubmission(submissionId: string, database: D1Database, env: Co
   const target = row.target_recipe_id
     ? await database.prepare("SELECT * FROM community_recipes WHERE id = ?").bind(row.target_recipe_id).first<RecipeRow>()
     : await database.prepare("SELECT * FROM community_recipes WHERE submission_id = ?").bind(row.id).first<RecipeRow>();
-  const ai = await summaries(env, database, [row], true);
-  return jsonResponse({ ...submissionDto(row, true, target), aiModeration: ai.get(row.id) });
+  const review = await manualReview(env, database, row);
+  return jsonResponse({ ...submissionDto(row, true, target), aiModeration: review.ai, reviewVersion: review.reviewVersion });
 }
 
 async function deletePublishedRecipe(database: D1Database, recipeId: string, adminId: string): Promise<Response> {
@@ -328,14 +328,20 @@ async function moderate(request: Request, env: CommunityEnv, database: D1Databas
   const reason = typeof body.rejectionReason === "string" ? body.rejectionReason.slice(0, 2000) : null;
   const eventId = id("audit");
   if (body.action === "reject") {
-    await database.batch([
+    const writes = await database.batch([
       database.prepare("UPDATE community_submissions SET status = 'rejected', rejection_reason = ?, moderator_notes = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'pending'").bind(reason, notes, now, adminId, submissionId),
-      database.prepare("INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason) VALUES (?, ?, ?, 'reject', ?, NULL, ?, ?)").bind(eventId, adminId, now, submissionId, notes, reason),
+      database.prepare("INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason) SELECT ?, ?, ?, 'reject', ?, NULL, ?, ? WHERE changes()=1").bind(eventId, adminId, now, submissionId, notes, reason),
     ]);
+    if (writes[0]?.meta?.changes !== 1) return jsonError("conflict", "Another moderator already reviewed this submission", 409);
     const updated = { ...row, status: "rejected" as const, rejection_reason: reason, moderator_notes: notes, reviewed_at: now, reviewed_by: adminId };
     return jsonResponse(submissionDto(updated, true));
   }
-  return approve(database, row, adminId, notes);
+  const review = await manualReview(env, database, row);
+  if (body.reviewVersion !== review.reviewVersion || review.ai.screeningActive)
+    return jsonError("conflict", "Screening is active or the review changed. Refresh before approving.", 409);
+  if (review.ai.flagged && body.acknowledgedReviewVersion !== review.reviewVersion)
+    return jsonError("conflict", "Acknowledge safety findings for this review before approving", 409);
+  return approve(database, row, adminId, notes, { review });
 }
 
 async function bulkApprove(request: Request, env: CommunityEnv, database: D1Database, adminId: string) {
@@ -359,14 +365,17 @@ async function bulkApprove(request: Request, env: CommunityEnv, database: D1Data
       continue;
     }
     try {
-      const response = await approve(database, row, adminId, null, version);
+      const response = await approve(database, row, adminId, null, { version });
       results.push({ id: item.id, approved: response.ok, reason: response.ok ? undefined : "Review changed" });
     } catch { results.push({ id: item.id, approved: false, reason: "Publication failed" }); }
   }
   return jsonResponse({ results });
 }
 
-async function approve(database: D1Database, row: SubmissionRow, adminId: string, notes: string | null, version?: string) {
+async function approve(database: D1Database, row: SubmissionRow, adminId: string, notes: string | null,
+  decision: { version: string } | { review: Awaited<ReturnType<typeof manualReview>> }) {
+  const version = "version" in decision ? decision.version : undefined;
+  const review = "review" in decision ? decision.review : undefined;
   const submissionId = row.id;
   const eventId = id("audit");
   const now = new Date().toISOString();
@@ -404,13 +413,15 @@ async function approve(database: D1Database, row: SubmissionRow, adminId: string
   const guardArgs = version ? [policy, model, version] : targetRecipe ? [recipeId, row.base_recipe_checksum] : [];
   const writes = await database.batch([
     database.prepare(`UPDATE community_submissions SET status = 'approved', moderator_notes = ?, reviewed_at = ?, reviewed_by = ?
-      WHERE id = ? AND status = 'pending' AND recipe_checksum=? AND payload_json=?${guard}`)
-      .bind(notes, now, adminId, submissionId, row.recipe_checksum, row.payload_json, ...guardArgs),
+      WHERE id = ? AND status = 'pending' AND recipe_checksum=? AND payload_json=? AND target_recipe_id IS ? AND base_recipe_checksum IS ?
+        AND author_google_login=? AND submitter_user_id=?${guard}${review ? ' AND ' + review.where : ''}`)
+      .bind(notes, now, adminId, submissionId, row.recipe_checksum, row.payload_json, row.target_recipe_id, row.base_recipe_checksum,
+        row.author_google_login, row.submitter_user_id, ...guardArgs, ...(review?.values ?? [])),
     recipeMutation,
     database.prepare(`INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason)
       SELECT ?, ?, ?, 'approve', ?, ?, ?, NULL WHERE changes()=1`).bind(eventId, adminId, now, submissionId, recipeId, notes),
   ]);
-  if (writes[0]?.meta?.changes === 0) return jsonError("conflict", "Review changed. Refresh the queue.", 409);
+  if (writes[0]?.meta?.changes !== 1) return jsonError("conflict", "Review changed. Refresh the queue.", 409);
   return jsonResponse({ ...submissionDto({ ...row, status: "approved", moderator_notes: notes, reviewed_at: now, reviewed_by: adminId }, true, targetRecipe), recipeId });
 }
 

@@ -1,3 +1,4 @@
+import { bytesChecksum } from "./checksum.js";
 import type { D1Database } from "./d1.js";
 import { jsonError, jsonResponse } from "./http.js";
 import { identifyVideo } from "./video.js";
@@ -157,4 +158,47 @@ export async function summaries(env: ModerationEnv, db: D1Database, rows: Revisi
     } catch { fallback = "error"; }
   }
   return new Map(rows.map(row => [row.id, summary(row, jobs.get(row.id), detail, fallback)]));
+}
+
+// Keep the version and the transactional predicate on the same fields. Never
+// send the stored job or SQL arguments to the client.
+const reviewFields: (keyof Job)[] = [
+  "recipe_checksum", "policy", "provider", "model", "status", "attempt", "dry_run",
+  "results_json", "findings_json", "images_expected", "images_checked", "error_code",
+  "retry_after", "updated_at", "completed_at",
+];
+
+export async function manualReview(env: ModerationEnv, db: D1Database,
+  row: Revision & { target_recipe_id: string | null; base_recipe_checksum: string | null; author_google_login: string; submitter_user_id: string }) {
+  const enabled = env.COMMUNITY_AI_MODERATION_ENABLED === "true";
+  let job: Job | null = null;
+  let missingTable = false;
+  try {
+    job = await db.prepare("SELECT * FROM community_ai_moderation WHERE submission_id = ?")
+      .bind(row.id).first<Job>();
+  } catch (error) {
+    // Pre-migration installations can still review manually. Other storage
+    // failures must never produce an approvable snapshot.
+    if (!String(error).includes("no such table: community_ai_moderation")) throw error;
+    missingTable = true;
+  }
+  const ai = summary(row, job ?? undefined, true, !enabled ? "disabled" : missingTable ? "error" : "pending");
+  if (!enabled) {
+    ai.canRetry = false;
+    ai.retryAction = "none";
+    ai.approvalVersion = null;
+  }
+  const active = job?.status === "processing" && Date.parse(job.updated_at) > Date.now() - leaseMs;
+  const values = job ? reviewFields.map(field => job[field]) : [];
+  const reviewVersion = await bytesChecksum(new TextEncoder().encode(JSON.stringify([
+    row.id, row.recipe_checksum, row.payload_json, row.status, row.target_recipe_id, row.base_recipe_checksum,
+    row.author_google_login, row.submitter_user_id, enabled, missingTable, policy, model, active, values,
+  ])));
+  const where = missingTable
+    ? "NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name='community_ai_moderation')"
+    : job
+      ? `EXISTS (SELECT 1 FROM community_ai_moderation a WHERE a.submission_id=community_submissions.id
+         AND ${reviewFields.map(field => "a." + field + " IS ?").join(" AND ")})`
+      : "NOT EXISTS (SELECT 1 FROM community_ai_moderation a WHERE a.submission_id=community_submissions.id)";
+  return { ai: { ...ai, screeningActive: active }, reviewVersion, where, values };
 }

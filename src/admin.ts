@@ -269,15 +269,42 @@ function dashboardScript() {
       if(a.checks.length)section.append(scores);
       if(item.status==='pending'){
         const button=node('button',{class:'review',text:a.attempt?'Retry screening':'Run screening',onclick:()=>screenItem(item,button)});
-        button.disabled=!a.canRetry||a.retryAction!=='retry'||(a.attemptStatus==='processing'&&!a.stale)||Date.parse(a.retryAfter)>Date.now();
+        button.disabled=a.screeningActive||!a.canRetry||a.retryAction!=='retry'||(a.attemptStatus==='processing'&&!a.stale)||Date.parse(a.retryAfter)>Date.now();
         section.append(button,node('div',{id:'feedback',role:'status'}));
       }
       return section;
+    }
+    function refreshDetail(item,message){
+      const notes=$('#moderator-notes')?.value;
+      const reason=$('#rejection-reason')?.value;
+      renderDetail(state.selected=item);
+      if(notes&&!$('#moderator-notes')){
+        $('.detail-side').append(node('label',{for:'moderator-notes',text:'Unsaved notes (copy before closing)'}),
+          node('textarea',{id:'moderator-notes',readonly:''}));
+      }
+      if(notes)$('#moderator-notes').value=notes;
+      if(reason&&$('#rejection-reason'))$('#rejection-reason').value=reason;
+      if(message)$('#dialog-content').prepend(node('p',{role:'alert',class:'change-banner',text:message}));
+    }
+    async function refreshConflict(seq,path){
+      try{
+        const updated=await request(path);
+        if(seq!==detailId)return;
+        refreshDetail(updated,updated.status==='pending'
+          ?'Review changed. Check the latest findings before deciding again.'
+          :'This submission has already been reviewed.');
+        load();
+      }catch(e){
+        if(seq===detailId)toast(e.message+' Reopen this review before deciding.',true);
+      }
     }
     async function screenItem(item,button){
       const seq=detailId, path=api+'/'+encodeURIComponent(item.id);
       const feedback=$('#feedback');
       button.disabled=true;feedback.textContent='Processing…';
+      const approve=$('.actions .approve');
+      if(approve)approve.disabled=true;
+      item.aiModeration.screeningActive=true;
       try{
         await request(path+'/ai-moderation/retry',{method:'POST',signal:AbortSignal.timeout(10000)});
         const deadline=Date.now()+30000;
@@ -288,12 +315,15 @@ function dashboardScript() {
           const updated=await request(path,{signal:AbortSignal.timeout(Math.min(5000,deadline-Date.now()))});
           if(seq!==detailId)return;
           if(updated.aiModeration.attemptStatus==='processing'&&!updated.aiModeration.stale)continue;
-          state.selected=updated;
-          $('#assessment').replaceWith(assessment(updated));
+          refreshDetail(updated,'Screening complete. Review the updated findings before deciding.');
           load();return;
         }
         feedback.textContent='Screening is taking longer than expected. Reopen to check progress.';
-      }catch(e){feedback.textContent=e.message+' Reopen the review to check availability.';}
+      }catch(e){
+        if(seq!==detailId)return;
+        if(e.status===409)return refreshConflict(seq,path);
+        feedback.textContent=e.message+' Reopen the review to check availability.';
+      }
     }
     async function openSubmission(id){
       const seq=++detailId;
@@ -364,14 +394,37 @@ function adminScript(): string {
 ${dashboardScript()}
     function renderDetail(item){const r=item.recipe||{};document.querySelector('#dialog-title').textContent=(item.submissionType==='update'?'Recipe update: ':'')+(r.name||'Recipe review');const main=node('div',{class:'detail-main'});const changes=changePanel(item);if(changes)main.append(changes);main.append(imageBox(r,'hero'),node('h2',{text:r.name||'Untitled recipe'}),formattedNode('p',{class:'description'},r.description||'No description provided.'));const ingredients=node('div',{class:'section'},[node('h3',{text:'Ingredients'})]);for(const ingredient of r.ingredients||[]){const details=ingredient.note||ingredient.description;const info=node('div',{class:'ingredient-info'},[node('div',{class:'ingredient-name',text:ingredient.name}),details?formattedNode('small',{},details):null]);const content=node('div',{class:'ingredient-content'},[imageBox(ingredient,'ingredient-image'),info]);const amount=[ingredient.amount,ingredient.unitName||ingredient.unit].filter(v=>v!==undefined&&v!=='').join(' ');ingredients.append(node('div',{class:'ingredient'},[content,node('div',{class:'amount',text:amount||'—'})]));}main.append(ingredients);const steps=node('ol',{class:'instructions'});for(const step of instructionItems(r.instructions))steps.append(formattedNode('li',{},step));main.append(node('div',{class:'section'},[node('h3',{text:'Instructions'}),steps]));if(r.garnish)main.append(node('div',{class:'section'},[node('h3',{text:'Garnish'}),formattedNode('p',{class:'description'},r.garnish)]));
       const side=node('aside',{class:'detail-side'});const facts=node('div',{class:'facts'},[fact('Submission type',item.submissionType==='update'?'Recipe update':'New recipe'),fact('Author',item.googleLogin),fact('Submitted',date(item.createdAt)),fact('Status',item.status),item.publishedRecipe?fact('Publication',item.publishedRecipe.status):null,item.publishedRecipe?fact('Recipe ID',item.publishedRecipe.id):(item.targetRecipeId?fact('Recipe ID',item.targetRecipeId):null),item.publishedRecipe?fact('Overall rating',ratingText(item.publishedRecipe)):null,fact('Method',recipeMethod(r)),fact('Glassware',glass(r)),fact('Servings',r.servings),fact('Checksum',item.recipeChecksum)]);side.append(assessment(item),facts);const tags=(r.tags||[]).map(tagName).filter(Boolean);if(tags.length)side.append(node('div',{class:'section'},[node('h3',{text:'Tags'}),node('div',{class:'tags'},tags.map(tag=>node('span',{class:'tag',text:tag})))]));if(item.reviewedAt)side.append(node('div',{class:'section'},[node('h3',{text:'Review record'}),fact('Reviewed',date(item.reviewedAt)),fact('Reviewed by',item.reviewedBy),item.rejectionReason?fact('Rejection reason',item.rejectionReason):null]));
-      if(item.status==='pending'){side.append(node('label',{for:'moderator-notes',text:'Moderator notes'}),node('textarea',{id:'moderator-notes',maxlength:'2000',placeholder:'Optional internal context…'}));const reason=node('div',{class:'reason-wrap',id:'reason-wrap',hidden:''},[node('label',{for:'rejection-reason',text:'Reason for rejection (optional)'}),node('textarea',{id:'rejection-reason',maxlength:'2000',placeholder:'Optionally explain what should be corrected…'})]);side.append(reason);const actions=node('div',{class:'actions'},[node('button',{class:'reject',type:'button',text:'Reject',onclick:showReject}),node('button',{class:'approve',type:'button',text:'Approve',onclick:()=>moderate('approve')})]);side.append(actions);}
+      if(item.status==='pending'){side.append(node('label',{for:'moderator-notes',text:'Moderator notes'}),node('textarea',{id:'moderator-notes',maxlength:'2000',placeholder:'Optional internal context…'}));const reason=node('div',{class:'reason-wrap',id:'reason-wrap',hidden:''},[node('label',{for:'rejection-reason',text:'Reason for rejection (optional)'}),node('textarea',{id:'rejection-reason',maxlength:'2000',placeholder:'Optionally explain what should be corrected…'})]);side.append(reason);const actions=node('div',{class:'actions'},[node('button',{class:'reject',type:'button',text:'Reject',onclick:showReject}),node('button',{class:'approve',type:'button',text:'Approve',disabled:item.aiModeration.screeningActive||!item.reviewVersion?'':null,onclick:()=>moderate('approve')})]);side.append(actions);}
       if(item.publishedRecipe?.status==='published')side.append(node('button',{class:'delete-published',type:'button',text:'Delete published recipe',onclick:()=>deletePublished(item.publishedRecipe.id)}));
       if(item.status==='rejected')side.append(node('button',{class:'delete-rejected',type:'button',text:'Permanently delete rejected recipe',onclick:()=>deleteRejected(item.id)}));
       document.querySelector('#dialog-content').replaceChildren(node('div',{class:'detail'},[main,side]));}
-    function showReject(){const wrap=document.querySelector('#reason-wrap');wrap.hidden=false;const actions=document.querySelector('.actions');actions.replaceChildren(node('button',{class:'confirm-reject',type:'button',text:'Confirm rejection',onclick:()=>moderate('reject')}),node('button',{class:'approve',type:'button',text:'Cancel',onclick:()=>renderDetail(state.selected)}));document.querySelector('#rejection-reason').focus();}
+    function showReject(){const wrap=document.querySelector('#reason-wrap');wrap.hidden=false;const actions=document.querySelector('.actions');actions.replaceChildren(node('button',{class:'confirm-reject',type:'button',text:'Confirm rejection',onclick:()=>moderate('reject')}),node('button',{class:'approve',type:'button',text:'Cancel',onclick:()=>refreshDetail(state.selected)}));document.querySelector('#rejection-reason').focus();}
     async function moderate(action){
-      if(action==='approve'&&state.selected.aiModeration.flagged&&!confirm('Override safety findings and publish the complete recipe?'))return;
-      const notes=document.querySelector('#moderator-notes')?.value.trim()||undefined;const reason=document.querySelector('#rejection-reason')?.value.trim()||undefined;for(const button of document.querySelectorAll('.actions button'))button.disabled=true;try{await request('/api/admin/community/submissions/'+encodeURIComponent(state.selected.id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,moderatorNotes:notes,rejectionReason:reason})});dialog.close();toast(action==='approve'?'Recipe approved and published.':'Recipe rejected.');await load();}catch(error){toast(error.message,true);for(const button of document.querySelectorAll('.actions button'))button.disabled=false;}}
+      const item=state.selected,seq=detailId,path=api+'/'+encodeURIComponent(item.id);
+      const decision={action,moderatorNotes:$('#moderator-notes')?.value.trim()||undefined,
+        rejectionReason:$('#rejection-reason')?.value.trim()||undefined};
+      if(action==='approve'){
+        if(item.aiModeration.screeningActive||!item.reviewVersion)return;
+        decision.reviewVersion=item.reviewVersion;
+        if(item.aiModeration.flagged){
+          if(!confirm('Override the current or historical safety findings in this review and publish the complete recipe?'))return;
+          decision.acknowledgedReviewVersion=item.reviewVersion;
+        }
+      }
+      const controls=document.querySelectorAll('.actions button:enabled,#assessment button:enabled');
+      for(const button of controls)button.disabled=true;
+      try{
+        await request(path,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(decision)});
+        if(seq===detailId)dialog.close();
+        toast(action==='approve'?'Recipe approved and published.':'Recipe rejected.');
+        await load();
+      }catch(error){
+        if(seq!==detailId)return;
+        if(error.status===409)return refreshConflict(seq,path);
+        toast(error.message,true);
+        for(const button of controls)button.disabled=false;
+      }
+    }
     async function deletePublished(recipeId){if(!confirm('Delete this published recipe? It will disappear from the public feed and any pending updates will be rejected.'))return;const button=document.querySelector('.delete-published');if(button)button.disabled=true;try{await request('/api/admin/community/recipes/'+encodeURIComponent(recipeId),{method:'DELETE'});dialog.close();toast('Published recipe deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
     async function deleteRejected(submissionId){if(!confirm('Permanently delete this rejected recipe? This removes its submission and moderation record and cannot be undone.'))return;const button=document.querySelector('.delete-rejected');if(button)button.disabled=true;try{await request('/api/admin/community/submissions/'+encodeURIComponent(submissionId),{method:'DELETE'});dialog.close();toast('Rejected recipe permanently deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
     document.querySelectorAll('[data-status]').forEach(button=>button.addEventListener('click',()=>{state.status=button.dataset.status;document.querySelectorAll('[data-status]').forEach(item=>item.classList.toggle('active',item===button));document.querySelector('#page-title').textContent=button.dataset.label;$('#pending-tools').hidden=state.status!=='pending';reset();}));
