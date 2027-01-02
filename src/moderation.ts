@@ -149,7 +149,7 @@ async function read(response: Response, limit: number): Promise<Uint8Array<Array
 
 async function moderate(key: string, input: unknown, signal: AbortSignal): Promise<Verdict> {
   const response = await fetch("https://api.openai.com/v1/moderations", {
-    method: "POST", redirect: "error", signal,
+  method: "POST", redirect: "manual", signal,
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
     body: JSON.stringify({ model, input }),
   });
