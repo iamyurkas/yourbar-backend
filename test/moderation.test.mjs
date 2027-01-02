@@ -742,3 +742,37 @@ test('disabling new screenings cannot bypass an existing safety finding', async 
   assert.equal((await f.approve(path, true)).status, 200);
   assert.equal(f.calls.length, 1);
 });
+
+test('historical self-votes stay excluded from detail, ranking and later recalculations', async t => {
+  const f = setup(t);
+  const path = await f.submit();
+  await f.drain();
+  const { reviewVersion } = (await f.api(path)).data;
+  const { recipeId } = (await f.api(path, 'PATCH', { action: 'approve', reviewVersion })).data;
+  const url = '/api/community/recipes/' + recipeId;
+  const migration = readFileSync('migrations/0004_exclude_author_ratings.sql','utf8');
+  const seed = f.sql.prepare("INSERT INTO community_recipe_ratings (recipe_id,user_id,rating,created_at,updated_at) VALUES (?,?,?,datetime('now'),datetime('now'))");
+  seed.run(recipeId, 'user', 5);
+  seed.run(recipeId, 'reader', 3);
+  f.sql.exec('UPDATE community_recipes SET rating_count=2, rating_sum=8');
+  f.sql.exec(migration);
+  f.sql.exec(migration);
+  const check = async expected => {
+    const detail = (await f.api(url)).data;
+    const feed = (await f.api('/api/community/recipes?sort=topRated')).data.items[0];
+    for (const row of [detail, feed]) {
+      assert.equal(row.averageRating, expected);
+      assert.equal(row.ratingCount, 1);
+      assert.equal(row.currentUserRating, null);
+    }
+  };
+  await check(3);
+  assert.equal((await f.api(url + '/rating','PUT',{rating:5})).status,403);
+  const response = await handleRequest(new Request(origin + url + '/rating', {
+    method: 'PUT', headers: { 'X-Test-User-Id':'reader','Content-Type':'application/json' },
+    body: JSON.stringify({rating: 4}),
+  }), f.env);
+  assert.equal(response.status, 200);
+  await check(4);
+  assert.equal(f.sql.prepare('SELECT COUNT(*) n FROM community_recipe_ratings').get().n, 2);
+});
