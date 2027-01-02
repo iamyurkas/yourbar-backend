@@ -614,6 +614,18 @@ Counts overlap. Review hidden photos explicitly. Only canonical local image path
 
 **Approve** on a card and **Approve selected** require confirmation. Both are limited to new pending recipes with clear text and all required photos screened, no errors, current or historical findings, video or unresolved checks. Select up to eight eligible recipes on the current page. Changing pages clears selection. Review individual failures before selecting again. Use full review for updates, exceptions, notes or rejection. Review changes against the live recipe and explicitly confirm any safety override. All decisions remain manual.
 
+#### Reviewing a recipe update
+
+Open **Review recipe** to see only changed fields. Each row names the change and compares **Published** with **Submitted**. **Show full recipe** loads the complete proposal on demand. The change count includes individual field edits. Ingredient matching reserves unchanged occurrences first, prefers stable IDs and then matches names when IDs do not conflict. Order changes compare the relative sequence of matched ingredients. The numbers in the order row refer to original positions. A single expanded base or style reference with the exact same catalogue ID as its compact form is treated as equivalent. Uncertain matches may appear as separate additions and removals.
+
+The published photo has no independent screening verdict in this response. Choose **Reveal published photo** to load it. Submitted photos follow their own screening status and require a separate reveal when flagged or unchecked. Only trusted image paths can load. Click or tap a visible photo to enlarge it. Use the arrow keys or Previous and Next to compare already revealed photos. Escape returns focus to the preview.
+
+The action footer stays visible while the recipe scrolls. **Reject update** keeps the published recipe. **Approve update** replaces it after a successful version check. **Destructive actions** contains the separate command for removing a publication. The safety shortcut in the header jumps to the findings. Expand **Technical details** for identifiers, screening history and category scores.
+
+Run `python test/comparison-browser.py` after `npm run check` with Python Playwright and Chromium available. An optional existing directory argument saves seven screenshots for each viewport using the repository cocktail icon and intercepted requests. Run `python test/dashboard-browser.py` for the queue, retry and conflict checks.
+
+For read-only staging acceptance after rollout, open a pending photo update through Access. Verify that the initial view contains only the changed photograph, that the published photo waits for reveal and that neither side displays its URL. Reveal the published side, compare both at full size, and press Escape. Expand the full recipe and technical details, scroll to the bottom and check that both update actions remain reachable. Repeat at phone width. Close without deciding, retrying or deleting. Verify the same filter, page and pending record remain. Use disposable local fixtures for decision and deletion tests.
+
 #### Administrator API and testing
 
 - For manual approval, fetch `GET /api/admin/community/submissions/:id` and send the returned top-level `reviewVersion` with `action: "approve"` in the PATCH request. If `aiModeration.flagged` is true, explicitly confirm the override and send that version again as `acknowledgedReviewVersion`. Active screening blocks approval. A changed review, missing acknowledgement or lost decision race returns HTTP 409. Reload the detail and decide again. Never automatically resubmit a decision.

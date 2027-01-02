@@ -82,7 +82,7 @@ with sync_playwright() as pw:
         cards.nth(1).locator('.reveal').click()
         assert cards.nth(1).locator('img').count()==1
         cards.nth(1).get_by_text('Review recipe').click()
-        assert page.locator('#assessment button').is_disabled()
+        assert page.locator('#assessment button').count()==0
         assert page.locator('.description').first.inner_text().startswith('<img')
         assert not page.locator('.description img').count()
         page.click('#dialog-close')
