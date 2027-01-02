@@ -539,3 +539,109 @@ test('video updates preserve submitted URL, recipe checksum and public contract'
   assert.equal(feed.items[0].recipe.video, youtube);
   assert.doesNotMatch(JSON.stringify(feed), /historicalFindings|aiModeration|videoStatus/);
 });
+
+const dashboard = submissions + '?dashboard=1';
+const bulk = submissions + '/bulk-approve';
+const selection = ({ id, recipeChecksum, aiModeration }) => ({ id, recipeChecksum, approvalVersion: aiModeration.approvalVersion });
+
+test('dashboard totals, filters, search and ordering precede pagination and never schedule checks', async t => {
+  const f = setup(t);
+  for (const name of ['Breeze', 'Sour', 'Storm']) await f.submit({ name });
+  await f.submit({ name: 'Fizz', video: 'https://youtu.be/abcdefghijk' });
+  await f.drain();
+  const before = f.calls.length;
+  f.sql.exec(`UPDATE community_ai_moderation SET status='error', attempt=2,
+    findings_json='{"prior":{"category":"violence","attempt":1,"item":"text"}}'
+    WHERE submission_id=(SELECT id FROM community_submissions WHERE payload_json LIKE '%Storm%')`);
+  const page = (await f.api(dashboard+'&sort=safety&limit=1')).data;
+  assert.equal(page.counts.all,4);
+  assert.equal(page.counts.clear,2);
+  assert.equal(page.counts.flagged,1);
+  assert.equal(page.counts.error,1);
+  assert.equal(page.counts.video,1);
+  assert.equal(page.counts.incomplete,1);
+  assert.equal(page.items[0].recipe.name,'Storm');
+  assert.equal(selection(page.items[0]).approvalVersion,null);
+  const next = await f.api(dashboard+'&sort=safety&limit=1&cursor='+page.nextCursor);
+  assert.notEqual(next.data.items[0].recipe.name,'Storm');
+  assert.equal((await f.api(dashboard+'&filter=historical')).data.items.length,1);
+  assert.equal((await f.api(dashboard+'&q=bReEz&limit=1')).data.items[0].recipe.name,'Breeze');
+  assert.equal((await f.api(dashboard+'&q=test%40&filter=clear')).data.items.length,2);
+  const video = (await f.api(dashboard+'&filter=video')).data.items[0];
+  assert.equal(video.aiModeration.videoPlatform,'youtube');
+  assert.equal(selection(video).approvalVersion,null);
+  assert.equal(f.calls.length,before);
+});
+
+test('quick and bulk approval validate fresh checks, handle partial success and prevent replay', async t => {
+  const f = setup(t);
+  for (const name of ['Aperitif','Clover','Sour','Lemon']) await f.submit({ name, imageUrl: photo });
+  await f.drain();
+  const items = (await f.api(dashboard)).data.items.map(selection);
+  assert.ok(items.every(i=>i.approvalVersion));
+  assert.ok([401,403].includes((await f.api(bulk,'POST',{items},false)).status));
+  assert.equal((await f.api(bulk,'POST',{items:Array(9).fill(items[0])})).status,400);
+  f.sql.prepare("UPDATE community_ai_moderation SET attempt=attempt+1 WHERE submission_id=?").run(items[1].id);
+  f.sql.prepare("UPDATE community_ai_moderation SET images_checked=0 WHERE submission_id=?").run(items[2].id);
+  items[3].recipeChecksum = 'stale';
+  const result = await f.api(bulk,'POST',{items});
+  assert.deepEqual(result.data.results.map(r=>r.approved),[true,false,false,false]);
+  assert.equal((await f.api(bulk,'POST',{items:[items[0]]})).data.results[0].approved,false);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM admin_moderation_events').get().n,1);
+  assert.equal((await f.api(dashboard+'&status=approved')).data.items.length,1);
+});
+
+test('disabled and unmigrated dashboard remain read only for screening', async t=>{
+  const f=setup(t,undefined,false);
+  f.env.COMMUNITY_AI_MODERATION_ENABLED='false';
+  await f.submit();
+  assert.equal((await f.api(dashboard)).data.counts.pending,1);
+  f.env.COMMUNITY_AI_MODERATION_ENABLED='true';
+  const page=(await f.api(dashboard)).data;
+  assert.equal(page.counts.error,1);
+  assert.equal(selection(page.items[0]).approvalVersion,null);
+  assert.equal(f.calls.length,0);
+});
+
+test('a lost approval race writes neither a published recipe nor a moderation event', async t => {
+  const f = setup(t);
+  await f.submit();
+  await f.drain();
+  const item = selection((await f.api(dashboard)).data.items[0]);
+  const db = f.env.YOURBAR_DB;
+  const batch = db.batch;
+  db.batch = statements => {
+    f.sql.exec("UPDATE community_ai_moderation SET status='processing',attempt=attempt+1");
+    return batch(statements);
+  };
+  const result = await f.api(bulk,'POST',{ items: [item] });
+  assert.equal(result.data.results[0].approved,false);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM admin_moderation_events').get().n,0);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM community_recipes').get().n,0);
+  assert.equal(f.sql.prepare('SELECT status FROM community_submissions').get().status,'pending');
+});
+
+test('clear updates cannot use the approval shortcut', async t => {
+  const f = setup(t);
+  const path = await f.submit();
+  await f.drain();
+  const approval = await f.api(path, 'PATCH', { action: 'approve' });
+  await f.submit({ name: 'Proposed' }, { targetRecipeId: approval.data.recipeId });
+  await f.drain();
+  const update = selection((await f.api(dashboard+'&filter=update')).data.items[0]);
+  assert.equal((await f.api(bulk,'POST',{items:[update]})).data.results[0].approved,false);
+  assert.equal(f.sql.prepare("SELECT json_extract(payload_json,'$.recipe.name') name FROM community_recipes").get().name,'Лимон');
+});
+
+test('current safety evidence stays visible and blocks shortcuts on incomplete checks', async t => {
+  const f = setup(t,()=>verdict(true));
+  await f.submit({ imageUrl: 'https://example.com/photo.jpg' });
+  await f.drain();
+  const page=(await f.api(dashboard+'&filter=flagged')).data;
+  assert.equal(page.counts.incomplete,1);
+  assert.equal(page.items[0].aiModeration.currentFlagged,true);
+  const item=selection(page.items[0]);
+  assert.equal(item.approvalVersion,null);
+  item.approvalVersion='forged';
+  assert.equal((await f.api(bulk,'POST',{items:[item]})).data.results[0].approved,false);
+});

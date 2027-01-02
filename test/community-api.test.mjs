@@ -104,6 +104,7 @@ class MemoryD1 {
     return null;
   }
   async all(sql, v) {
+    if (sql.includes("FROM community_recipes WHERE submission_id IN")) return { results: [...this.recipes.values()].filter(r => v.includes(r.submission_id)) };
     if (sql.includes('INNER JOIN community_recipes r ON r.submission_id = s.id')) {
       const [limit, offset] = v;
       const rows = [...this.recipes.values()]

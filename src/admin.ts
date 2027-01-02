@@ -104,13 +104,212 @@ function adminStyles(): string {
     .toast { position:fixed; right:24px; bottom:24px; z-index:20; max-width:380px; padding:13px 16px; border-radius:11px; background:var(--brand-dark); color:#fff; box-shadow:var(--shadow); font-size:13px; transform:translateY(20px); opacity:0; pointer-events:none; transition:.2s ease; }
     .toast.show { transform:none; opacity:1; }
     .toast.error { background:#7b2d2d; }
+    .tools,.signals {display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:12px 0;font-size:13px}
+    .tools button,select,input,.reveal {background:white;color:var(--ink);font:inherit;padding:10px;border:1px solid #bccdc1;border-radius:9px;max-width:100%}
+    .tools input[type=search]{flex:1;min-width:160px}
+    .tools input[type=checkbox]{width:21px;height:21px;accent-color:var(--brand)}
+    .tools .quick,#approve {background:var(--brand);color:white}
+    .tools button[aria-pressed=true]{outline:2px solid var(--brand);outline-offset:1px}
+    button:disabled{opacity:.55;cursor:default}
+    .chip {background:#eef1ef;color:#45534a;border-radius:6px;font-size:12px;font-weight:650;padding:5px 7px}
+    .chip.clear {background:#def4e6;color:#145431}
+    .chip.flagged,.chip.historical {background:#ffe1df;color:#922220}
+    .chip.incomplete,.chip.video,.chip.error {background:#fff0cf;color:#774800}
+    .chip.processing {background:#e2efff;color:#174a89}
+    .card-image {aspect-ratio:auto;height:112px}
+    .card-body {padding:14px}.card-body .tools{margin-bottom:0}
+    .reveal{font:600 13px system-ui;color:#802826}.ingredient-image .reveal{padding:6px 2px;font-size:11px}
+    #assessment,#report,.detail,.card{overflow-wrap:anywhere}
+    #assessment {padding-bottom:16px;margin-bottom:16px;border-bottom:1px solid var(--line);font-size:14px}
+    #assessment summary {cursor:pointer;margin:12px 0}
+    #assessment .fact {margin:8px 0}
+    #feedback {padding-top:8px}
     @media (max-width:780px) { .shell{display:block}.sidebar{position:static;height:auto;padding:18px}.brand{margin-bottom:18px}.nav-label,.sidebar-foot{display:none}.nav{grid-template-columns:repeat(3,1fr)}.nav button{padding:10px 8px;font-size:12px}.nav button span:first-child{overflow:hidden;text-overflow:ellipsis}.count{display:none}main{padding:24px 16px 45px}.topbar{align-items:center}.subtitle{display:none}.detail{display:block}.detail-main{border-right:0;border-bottom:1px solid var(--line)}.dialog-head{padding:15px 17px}.detail-main,.detail-side{padding:18px}.actions{margin:22px -18px -18px;padding:15px 18px}.grid{grid-template-columns:1fr}}`;
+}
+
+function dashboardScript() {
+  return String.raw`
+    const $=selector=>document.querySelector(selector);
+    const api='/api/admin/community/submissions';
+    const labels={all:'Pending',clear:'AI clear',flagged:'Flagged',incomplete:'Incomplete',pending:'Not screened',processing:'Processing',error:'Errors',video:'Video review',historical:'Historical findings',create:'New recipes',update:'Recipe updates'};
+    const messages={
+      image_origin:'Image is hosted outside the configured environment.',image_missing:'Image could not be retrieved.',
+      provider_auth:'Moderation provider authentication failed.',rate_limited:'Moderation service rate limit reached.',
+      video_requires_manual_review:'Video requires administrator review.',screening_required:'This recipe has not been screened yet.',
+      missing_key:'Provider credentials are missing.',storage_unavailable:'Screening storage unavailable. Check the migration.',
+      image_count:'More than three photos require manual review.',image_url:'Unsupported image address.',
+      image_checksum:'Image content does not match its address.',image_budget:'Image processing limit reached.',
+      stale_attempt:'Processing timed out.',disabled:'Disabled',not_applicable:'Not applicable',pending_review:'Review required',
+      current_safety_finding:'Current safety concern',historical_safety_finding:'Previous safety concern',
+      unsupported_video_url:'Unsupported video link',unresolved_video_link:'Unresolved short link',
+      image_format:'Unsupported image format.',image_expired:'Image access expired.',image_unavailable:'Image temporarily unavailable.',
+      provider_rejected:'Provider rejected the request.',provider_unavailable:'Screening service unavailable.',invalid_response:'Invalid provider response.',
+      size_limit:'Screening size limit exceeded.',timeout:'Screening timed out.',network:'Network error.',
+      configure:'Configuration change required',wait:'Wait before retrying',manual_review:'Manual review required',
+      none:'Retry unavailable',retry:'Available',youtube:'YouTube',instagram:'Instagram',tiktok:'TikTok',unknown:'Unknown platform'
+    };
+    function label(code){
+      return messages[code]||labels[code]||String(code||'—').replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
+    }
+    function chip(key,text){
+      const icon=({clear:'✓',flagged:'⚠',historical:'⚠',video:'▷',processing:'◷',incomplete:'!',error:'!'})[key]||'·';
+      return node('span',{class:'chip '+key,text:icon+' '+text});
+    }
+    function indicators(a){
+      const tags=node('div',{class:'signals'});
+      if(a.currentFlagged)tags.append(chip('flagged','Flagged'));
+      if(a.historicalFindings.length)tags.append(chip('historical','Historical findings'));
+      if(a.status!=='flagged'||!a.flagged)tags.append(chip(a.status,label(a.status)));
+      tags.append(chip(a.textStatus,'Text · '+label(a.textStatus)),
+        chip(a.imageStatus,'Photos '+a.imagesChecked+'/'+a.imagesExpected+' · '+label(a.imageStatus)),
+        a.hasVideo?chip('video',label(a.videoPlatform)+' · Review required'):chip('neutral','No video'));
+      if(a.hasVideo&&a.videoKind!=='video')tags.append(chip('video',a.videoKind==='short_link'?'Unresolved link':'Unsupported link'));
+      return tags;
+    }
+    function imageBox(recipe,className,a=state.selected.aiModeration){
+      const box=node('div',{class:className});
+      const fallback=()=>box.replaceChildren(node('span',{text:'🍸',title:recipe.imageUrl?'Image unavailable':'No photo'}));
+      const url=recipe.imageUrl;
+      if(typeof url!=='string'||!/^https:\/\/[a-z0-9.-]+\/images\/[a-f0-9]{64}\.(jpg|png|webp)$/.test(url)||
+        !(url.startsWith(location.origin+'/images/')||(config.allowProductionPhotos&&url.startsWith('https://api.yourbar.app/images/')))){fallback();return box;}
+      const show=()=>box.replaceChildren(node('img',{src:url,alt:recipe.name||'',loading:'lazy',referrerpolicy:'no-referrer',onerror:fallback}));
+      if(a.imageStatus==='clear'&&!a.flagged)show();
+      else box.append(node('button',{class:'reveal',text:className==='ingredient-image'?'Reveal':'⚠ Reveal hidden photo',title:'Sensitive or unchecked photo','aria-label':'Reveal sensitive or unchecked photo',onclick:show}));
+      return box;
+    }
+    const chosen=new Set();
+    let busy=false, generation=0, detailId=0, cursor=null, previous=[];
+    const eligible=item=>item.status==='pending'&&item.submissionType==='create'&&!!item.aiModeration.approvalVersion;
+    function sync(){
+      $('#selected').textContent=chosen.size+' selected';
+      $('#approve').disabled=busy||!chosen.size;
+      $('#select').disabled=busy||!state.items.some(eligible);
+      $('#clear').disabled=busy||!chosen.size;
+      for(const input of grid.querySelectorAll('input')){
+        input.checked=chosen.has(input.value);
+        input.disabled=busy;
+      }
+      for(const b of grid.querySelectorAll('.quick'))b.disabled=busy;
+    }
+    async function publish(items){
+      if(busy||!items.length||!confirm('Approve and publish '+items.length+' recipe(s)?'))return;
+      busy=true;sync();
+      try{
+        const {results}=await request(api+'/bulk-approve',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({items:items.map(i=>({id:i.id,recipeChecksum:i.recipeChecksum,approvalVersion:i.aiModeration.approvalVersion}))})});
+        const failed=results.filter(r=>!r.approved);
+        $('#report').textContent=(results.length-failed.length)+' published. '+failed.map(r=>items.find(i=>i.id===r.id).recipe.name+' — '+r.reason).join(' · ');
+        await reset();
+      }catch(e){$('#report').textContent=e.message+' Refresh to verify publication.';}
+      finally{busy=false;sync();}
+    }
+    function render(){
+      grid.replaceChildren();
+      for(const item of state.items){
+        const recipe=item.recipe, a=item.aiModeration;
+        const media=imageBox(recipe,'card-image',a);
+        media.append(node('span',{class:'badge',text:item.submissionType==='update'?'Update':'New'}));
+        const body=node('div',{class:'card-body'},[
+          node('h2',{text:recipe.name}),node('div',{class:'author',text:item.googleLogin}),
+          node('div',{class:'meta',text:date(item.createdAt)+' · '+recipe.ingredients.length+' ingredients · '+recipeMethod(recipe)}),
+          indicators(a)]);
+        if(item.publishedRecipe)body.append(node('p',{text:ratingText(item.publishedRecipe)}));
+        const actions=node('div',{class:'tools'},[node('button',{text:'Review recipe',onclick:()=>openSubmission(item.id)})]);
+        if(eligible(item)){
+          actions.prepend(node('input',{type:'checkbox',value:item.id,'aria-label':'Select '+recipe.name,onchange:e=>{
+            if(e.target.checked)chosen.add(item.id);else chosen.delete(item.id);sync();
+          }}));
+          actions.append(node('button',{class:'quick',text:'Approve',onclick:()=>publish([item])}));
+        }
+        body.append(actions);
+        grid.append(node('article',{class:'card'},[media,body]));
+      }
+      sync();
+    }
+    function reset(){previous=[];return load(null);}
+    async function load(next=cursor){
+      const seq=++generation;
+      chosen.clear();state.items=[];render();setStatus('Loading…');
+      $('#load-more').hidden=$('#back').hidden=true;
+      const params=new URLSearchParams({dashboard:'1',status:state.status,limit:'8',sort:$('#sort').value,
+        q:$('#search').value,filter:state.status==='pending'?$('#filter').value:'all'});
+      if(next)params.set('cursor',next);
+      try{
+        const data=await request(api+'?'+params);
+        if(seq!==generation)return;
+        if(!data.items.length&&next)return reset();
+        state.items=data.items;state.nextCursor=data.nextCursor;cursor=next;
+        for(const key of ['pending','approved','rejected'])$('[data-count="'+key+'"]').textContent=data.counts[key==='pending'?'all':key];
+        $('#summary').replaceChildren(...Object.keys(labels).slice(0,8).map(key=>node('button',{
+          class:'chip '+key,text:labels[key]+'  '+data.counts[key],'aria-pressed':$('#filter').value===key,
+          onclick:()=>{$('#filter').value=key;reset();}
+        })));
+        $('#load-more').hidden=!data.nextCursor;$('#back').hidden=!previous.length;
+        setStatus(data.items.length?'Page '+(previous.length+1)+' · '+data.items.length+' shown':'No matching submissions');
+        render();
+      }catch(e){if(seq===generation){setStatus(e.message,true);grid.replaceChildren([401,403].includes(e.status)?authHelp(e.message):emptyState('Could not load submissions',e.message));}}
+    }
+    function assessment(item){
+      const a=item.aiModeration;
+      const section=node('section',{id:'assessment'},[node('h3',{text:'AI moderation'}),indicators(a),
+        fact('Current findings',a.currentFlagged?a.categories.join(', ')||'Flagged':'None recorded'),
+        fact('Historical findings',a.historicalFindings.map(f=>f.item+' · '+f.category+' (attempt '+f.attempt+')').join(', ')||'None recorded'),
+        fact('Review reasons',a.reviewReasons.map(label).join(' · ')||'None'),
+        fact('Provider / model',[a.provider,a.model].filter(Boolean).join(' / ')),
+        fact('Last screening',date(a.completedAt||a.updatedAt)),fact('Attempts',String(a.attempt||0)),
+        fact('Retry',label(a.retryAction)+(a.retryAfter?' · '+date(a.retryAfter):''))]);
+      if(a.errorCode&&!a.reviewReasons.includes(a.errorCode))section.append(fact('Error',label(a.errorCode)));
+      if(a.hasVideo){
+        section.append(node('p',{text:'Approval publishes the entire recipe including this video link.'}));
+        if(a.videoUrl&&a.videoUrl.startsWith('https://'))section.append(node('a',{href:a.videoUrl,target:'_blank',rel:'noopener noreferrer',text:'Open submitted video ↗'}));
+        else section.append(node('p',{text:item.recipe.video}));
+      }
+      const scores=node('details',{},[node('summary',{text:'Category scores · model signals, not probabilities'})]);
+      for(const c of a.checks)scores.append(fact(c.item,c.error?label(c.error):Object.entries(c.verdict?.scores||{}).map(([k,v])=>k+' '+v).join(' · ')));
+      if(a.checks.length)section.append(scores);
+      if(item.status==='pending'){
+        const button=node('button',{class:'review',text:a.attempt?'Retry screening':'Run screening',onclick:()=>screenItem(item,button)});
+        button.disabled=!a.canRetry||a.retryAction!=='retry'||(a.attemptStatus==='processing'&&!a.stale)||Date.parse(a.retryAfter)>Date.now();
+        section.append(button,node('div',{id:'feedback',role:'status'}));
+      }
+      return section;
+    }
+    async function screenItem(item,button){
+      const seq=detailId, path=api+'/'+encodeURIComponent(item.id);
+      const feedback=$('#feedback');
+      button.disabled=true;feedback.textContent='Processing…';
+      try{
+        await request(path+'/ai-moderation/retry',{method:'POST',signal:AbortSignal.timeout(10000)});
+        const deadline=Date.now()+30000;
+        while(Date.now()<deadline){
+          await new Promise(resolve=>setTimeout(resolve,2500));
+          if(seq!==detailId)return;
+          if(Date.now()>=deadline)break;
+          const updated=await request(path,{signal:AbortSignal.timeout(Math.min(5000,deadline-Date.now()))});
+          if(seq!==detailId)return;
+          if(updated.aiModeration.attemptStatus==='processing'&&!updated.aiModeration.stale)continue;
+          state.selected=updated;
+          $('#assessment').replaceWith(assessment(updated));
+          load();return;
+        }
+        feedback.textContent='Screening is taking longer than expected. Reopen to check progress.';
+      }catch(e){feedback.textContent=e.message+' Reopen the review to check availability.';}
+    }
+    async function openSubmission(id){
+      const seq=++detailId;
+      dialog.showModal();$('#dialog-content').replaceChildren(node('div',{class:'loading',text:'Loading recipe…'}));
+      try{
+        const item=await request(api+'/'+encodeURIComponent(id));
+        if(seq===detailId)renderDetail(state.selected=item);
+      }catch(e){if(seq===detailId){dialog.close();toast(e.message,true);}}
+    }
+  `;
 }
 
 function adminScript(): string {
   return `
     const config=window.__YOURBAR_ADMIN_CONFIG__||{};
-    const state={status:'pending',items:[],nextCursor:null,loading:false,selected:null};
+    const state={status:'pending',items:[],nextCursor:null,selected:null};
     const grid=document.querySelector('#grid'); const statusLine=document.querySelector('#status-line'); const dialog=document.querySelector('#review-dialog');
     const escapeText=(value)=>value==null?'':String(value);
     const date=(value)=>value?new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(value)):'—';
@@ -120,50 +319,93 @@ function adminScript(): string {
     const comparable=(value)=>JSON.stringify(value??null);
     const summary=(value)=>{if(Array.isArray(value))return value.map(item=>typeof item==='object'?(item.name||JSON.stringify(item)):item).join(', ');if(value&&typeof value==='object')return value.name||JSON.stringify(value);return value==null||value===''?'—':String(value);};
     const ratingText=(recipe)=>recipe&&Number(recipe.ratingCount)>0?(Number(recipe.averageRating||0).toFixed(1).replace(/\.0$/,'')+' ★ ('+recipe.ratingCount+' rating'+(recipe.ratingCount===1?'':'s')+')'):'No ratings yet';
-    function recipeChanges(before,after){const fields=[['Name','name'],['Description','description'],['Instructions','instructions'],['Ingredients','ingredients'],['Method','method'],['Method name','methodName'],['Glassware','glasswareName'],['Garnish','garnish'],['Tags','tags'],['Servings','servings'],['Image','imageUrl'],['Video','video']];return fields.filter(([,key])=>comparable(before?.[key])!==comparable(after?.[key])).map(([label,key])=>({label,before:summary(before?.[key]),after:summary(after?.[key])}));}
+    function recipeChanges(before,after){
+      const changes=[];
+      const add=(label,oldValue,newValue)=>{
+        if(comparable(oldValue)===comparable(newValue))return;
+        let left=summary(oldValue),right=summary(newValue);
+        if(left===right){left=comparable(oldValue);right=comparable(newValue);}
+        changes.push({label,before:left,after:right});
+      };
+      for(const key of new Set([...Object.keys(before),...Object.keys(after)])){
+        if(key==='ingredients')continue;
+        const title=key==='imageUrl'?'Photograph':key==='video'?'Video link':key.replace(/([A-Z])/g,' $1').replace(/^./,c=>c.toUpperCase());
+        add(title,before[key],after[key]);
+      }
+      const remaining=[...before.ingredients];
+      const amount=i=>[i.amount,i.unitName||i.unit].filter(v=>v!=null).join(' ');
+      const describe=i=>[i.name,amount(i),i.imageUrl].filter(Boolean).join(' · ');
+      for(const next of after.ingredients){
+        const index=remaining.findIndex(i=>i.id&&next.id?i.id===next.id:i.name===next.name);
+        if(index<0){add('Added ingredient',null,describe(next));continue;}
+        const old=remaining.splice(index,1)[0];
+        const count=changes.length;
+        add('Ingredient name',old.name,next.name);
+        add(next.name+' · quantity',amount(old),amount(next));
+        add(next.name+' · photograph',old.imageUrl,next.imageUrl);
+        if(count===changes.length)add(next.name+' · details',old,next);
+      }
+      for(const old of remaining)add('Removed ingredient',describe(old),null);
+      if(!changes.length)add('Ingredient order',before.ingredients,after.ingredients);
+      return changes;
+    }
     function changePanel(item){if(item.submissionType!=='update'||!item.publishedRecipe)return null;const changes=recipeChanges(item.publishedRecipe.recipe,item.recipe);const panel=node('div',{class:'change-banner'},[node('strong',{text:'Update to an existing recipe'}),document.createTextNode(changes.length?' Review the fields changed since the currently published version.':' The submitted recipe matches the currently published version.')]);if(changes.length){const list=node('div',{class:'change-list'});for(const change of changes)list.append(node('div',{class:'change'},[node('strong',{text:change.label}),node('div',{class:'change-values'},[node('div',{class:'change-value',text:'Published: '+change.before}),node('div',{class:'change-value new',text:'Submitted: '+change.after})])]));panel.append(list);}return panel;}
     function node(tag,attrs={},children=[]){const el=document.createElement(tag);for(const [key,value] of Object.entries(attrs)){if(key==='class')el.className=value;else if(key==='text')el.textContent=escapeText(value);else if(key.startsWith('on'))el.addEventListener(key.slice(2),value);else if(value!=null)el.setAttribute(key,String(value));}for(const child of [].concat(children))if(child)el.append(child);return el;}
     function inlineMarkup(value){const fragment=document.createDocumentFragment();const text=escapeText(value);const pattern=/\\*\\*([^*\\n]+)\\*\\*|\\*([^*\\n]+)\\*/g;let offset=0;for(const match of text.matchAll(pattern)){if(match.index>offset)fragment.append(document.createTextNode(text.slice(offset,match.index)));fragment.append(node(match[1]!==undefined?'strong':'em',{text:match[1]??match[2]}));offset=match.index+match[0].length;}if(offset<text.length)fragment.append(document.createTextNode(text.slice(offset)));return fragment;}
     function formattedNode(tag,attrs,value){return node(tag,attrs,[inlineMarkup(value)]);}
-    function imageBox(recipe,className){const box=node('div',{class:className});if(recipe.imageUrl){const image=node('img',{src:recipe.imageUrl,alt:recipe.name||'',loading:'lazy',referrerpolicy:'no-referrer'});image.addEventListener('error',()=>{box.replaceChildren(node('span',{text:'🍸'}));});box.append(image);}else box.append(node('span',{text:'🍸'}));return box;}
     function setStatus(message,error=false){statusLine.textContent=message;statusLine.className='status'+(error?' error':'');}
-    function toast(message,error=false){const el=document.querySelector('#toast');el.textContent=message;el.className='toast show'+(error?' error':'');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.className='toast',3200);}
+    function toast(message,error=false){const el=document.querySelector('#toast');(dialog.open?dialog:document.body).append(el);el.textContent=message;el.className='toast show'+(error?' error':'');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.className='toast',3200);}
     function emptyState(title,message){const empty=node('div',{class:'empty'});empty.append(node('div',{},[node('strong',{text:title}),node('p',{text:message})]));return empty;}
     function authHelp(message){const empty=node('div',{class:'empty'});empty.append(node('div',{},[node('strong',{text:'Admin API is not authenticated'}),node('p',{text:message+' Protect /admin, /admin/*, and /api/admin/community/* with the same Cloudflare Access application, then reopen /admin after signing in.'}),node('p',{},[document.createTextNode('For local preview only, run '),node('code',{text:'.dev.vars.staging'}),document.createTextNode(' with AUTH_TEST_MODE=true, apply the local D1 migration, and run the staging environment locally.')])]));return empty;}
-    function render(){grid.replaceChildren();if(state.loading&&!state.items.length){grid.append(node('div',{class:'loading',text:'Loading moderation queue…'}));return;}if(!state.items.length){grid.append(emptyState(state.status==='pending'?'Queue is clear':'Nothing here yet',state.status==='pending'?'There are no recipes waiting for review.':'No submissions have this status.'));return;}for(const item of state.items){const recipe=item.recipe||{};const media=imageBox(recipe,'card-image');media.append(node('span',{class:'badge',text:item.submissionType==='update'?'update':item.status}));const body=node('div',{class:'card-body'});body.append(node('h2',{text:recipe.name||'Untitled recipe'}),node('div',{class:'author',text:item.googleLogin||'Unknown author'}));const meta=node('div',{class:'meta'},[node('span',{text:(recipe.ingredients?.length||0)+' ingredients'}),node('span',{text:recipeMethod(recipe)}),node('span',{text:date(item.createdAt)}),item.publishedRecipe?node('span',{text:ratingText(item.publishedRecipe)}):null]);const review=node('button',{class:'review',type:'button',text:'Review recipe',onclick:()=>openSubmission(item.id)});body.append(meta,review);grid.append(node('article',{class:'card'},[media,body]));}}
-    async function request(url,options={}){const headers={...(config.testAdminHeader?{'X-Test-Admin':'true','X-Test-User-Id':'admin-local','X-Test-User-Email':'admin@example.com'}:{}),...(options.headers||{})};const response=await fetch(url,{credentials:'same-origin',...options,headers});const type=response.headers.get('content-type')||'';const body=type.includes('application/json')?await response.json():null;if(!response.ok){const error=new Error(body?.error?.message||('Request failed ('+response.status+')'));error.status=response.status;error.code=body?.error?.code;throw error;}return body;}
-    async function load({append=false,cursor=null}={}){if(state.loading)return;state.loading=true;if(!append){state.items=[];state.nextCursor=null;}render();setStatus('Loading '+state.status+' submissions…');try{const suffix=cursor?'&cursor='+encodeURIComponent(cursor):'';const data=await request('/api/admin/community/submissions?status='+state.status+'&limit=24'+suffix);state.items=append?state.items.concat(data.items):data.items;state.nextCursor=data.nextCursor;setStatus(state.items.length+' submission'+(state.items.length===1?'':'s'));render();document.querySelector('#load-more').hidden=!state.nextCursor;updateCounts();}catch(error){setStatus(error.message,true);grid.replaceChildren(error.status===401?authHelp(error.message):emptyState('Could not load submissions',error.message));}finally{state.loading=false;}}
-    async function updateCounts(){for(const status of ['pending','approved','rejected']){try{const data=await request('/api/admin/community/submissions?status='+status+'&limit=50');document.querySelector('[data-count="'+status+'"]').textContent=data.items.length+(data.nextCursor?'+':'');}catch{document.querySelector('[data-count="'+status+'"]').textContent='—';}}}
+    async function request(url,options={}){const headers={...(config.testAdminHeader?{'X-Test-Admin':'true','X-Test-User-Id':'admin-local','X-Test-User-Email':'admin@example.com'}:{}),...(options.headers||{})};const response=await fetch(url,{credentials:'same-origin',...options,headers});const type=response.headers.get('content-type')||'';const body=type.includes('application/json')?await response.json():null;if(!response.ok||!body){const status=response.ok?401:response.status;
+      const error=new Error(({401:'Sign in again with Cloudflare Access.',403:'Administrator access required.',409:'Review state changed. Refresh and check eligibility.',429:'Rate limit reached. Wait before trying again.'})[status]||body?.error?.message||('Request failed ('+status+')'));error.status=status;error.code=body?.error?.code;throw error;}return body;}
     function fact(label,value){return node('div',{class:'fact'},[node('span',{text:label}),node('strong',{text:value||'—'})]);}
     function instructionItems(value){const values=Array.isArray(value)?value:String(value||'').split(/\\r?\\n/).filter(Boolean);return values.length?values:['No instructions provided'];}
-    async function openSubmission(id){dialog.showModal();document.querySelector('#dialog-content').replaceChildren(node('div',{class:'loading',text:'Loading recipe…'}));try{state.selected=await request('/api/admin/community/submissions/'+encodeURIComponent(id));renderDetail(state.selected);}catch(error){dialog.close();toast(error.message,true);}}
+${dashboardScript()}
     function renderDetail(item){const r=item.recipe||{};document.querySelector('#dialog-title').textContent=(item.submissionType==='update'?'Recipe update: ':'')+(r.name||'Recipe review');const main=node('div',{class:'detail-main'});const changes=changePanel(item);if(changes)main.append(changes);main.append(imageBox(r,'hero'),node('h2',{text:r.name||'Untitled recipe'}),formattedNode('p',{class:'description'},r.description||'No description provided.'));const ingredients=node('div',{class:'section'},[node('h3',{text:'Ingredients'})]);for(const ingredient of r.ingredients||[]){const details=ingredient.note||ingredient.description;const info=node('div',{class:'ingredient-info'},[node('div',{class:'ingredient-name',text:ingredient.name}),details?formattedNode('small',{},details):null]);const content=node('div',{class:'ingredient-content'},[imageBox(ingredient,'ingredient-image'),info]);const amount=[ingredient.amount,ingredient.unitName||ingredient.unit].filter(v=>v!==undefined&&v!=='').join(' ');ingredients.append(node('div',{class:'ingredient'},[content,node('div',{class:'amount',text:amount||'—'})]));}main.append(ingredients);const steps=node('ol',{class:'instructions'});for(const step of instructionItems(r.instructions))steps.append(formattedNode('li',{},step));main.append(node('div',{class:'section'},[node('h3',{text:'Instructions'}),steps]));if(r.garnish)main.append(node('div',{class:'section'},[node('h3',{text:'Garnish'}),formattedNode('p',{class:'description'},r.garnish)]));
-      const side=node('aside',{class:'detail-side'});const facts=node('div',{class:'facts'},[fact('Submission type',item.submissionType==='update'?'Recipe update':'New recipe'),fact('Author',item.googleLogin),fact('Submitted',date(item.createdAt)),fact('Status',item.status),item.publishedRecipe?fact('Publication',item.publishedRecipe.status):null,item.publishedRecipe?fact('Recipe ID',item.publishedRecipe.id):(item.targetRecipeId?fact('Recipe ID',item.targetRecipeId):null),item.publishedRecipe?fact('Overall rating',ratingText(item.publishedRecipe)):null,fact('Method',recipeMethod(r)),fact('Glassware',glass(r)),fact('Servings',r.servings),fact('Checksum',item.recipeChecksum)]);side.append(facts);const tags=(r.tags||[]).map(tagName).filter(Boolean);if(tags.length)side.append(node('div',{class:'section'},[node('h3',{text:'Tags'}),node('div',{class:'tags'},tags.map(tag=>node('span',{class:'tag',text:tag})))]));if(item.reviewedAt)side.append(node('div',{class:'section'},[node('h3',{text:'Review record'}),fact('Reviewed',date(item.reviewedAt)),fact('Reviewed by',item.reviewedBy),item.rejectionReason?fact('Rejection reason',item.rejectionReason):null]));
+      const side=node('aside',{class:'detail-side'});const facts=node('div',{class:'facts'},[fact('Submission type',item.submissionType==='update'?'Recipe update':'New recipe'),fact('Author',item.googleLogin),fact('Submitted',date(item.createdAt)),fact('Status',item.status),item.publishedRecipe?fact('Publication',item.publishedRecipe.status):null,item.publishedRecipe?fact('Recipe ID',item.publishedRecipe.id):(item.targetRecipeId?fact('Recipe ID',item.targetRecipeId):null),item.publishedRecipe?fact('Overall rating',ratingText(item.publishedRecipe)):null,fact('Method',recipeMethod(r)),fact('Glassware',glass(r)),fact('Servings',r.servings),fact('Checksum',item.recipeChecksum)]);side.append(assessment(item),facts);const tags=(r.tags||[]).map(tagName).filter(Boolean);if(tags.length)side.append(node('div',{class:'section'},[node('h3',{text:'Tags'}),node('div',{class:'tags'},tags.map(tag=>node('span',{class:'tag',text:tag})))]));if(item.reviewedAt)side.append(node('div',{class:'section'},[node('h3',{text:'Review record'}),fact('Reviewed',date(item.reviewedAt)),fact('Reviewed by',item.reviewedBy),item.rejectionReason?fact('Rejection reason',item.rejectionReason):null]));
       if(item.status==='pending'){side.append(node('label',{for:'moderator-notes',text:'Moderator notes'}),node('textarea',{id:'moderator-notes',maxlength:'2000',placeholder:'Optional internal context…'}));const reason=node('div',{class:'reason-wrap',id:'reason-wrap',hidden:''},[node('label',{for:'rejection-reason',text:'Reason for rejection (optional)'}),node('textarea',{id:'rejection-reason',maxlength:'2000',placeholder:'Optionally explain what should be corrected…'})]);side.append(reason);const actions=node('div',{class:'actions'},[node('button',{class:'reject',type:'button',text:'Reject',onclick:showReject}),node('button',{class:'approve',type:'button',text:'Approve',onclick:()=>moderate('approve')})]);side.append(actions);}
       if(item.publishedRecipe?.status==='published')side.append(node('button',{class:'delete-published',type:'button',text:'Delete published recipe',onclick:()=>deletePublished(item.publishedRecipe.id)}));
       if(item.status==='rejected')side.append(node('button',{class:'delete-rejected',type:'button',text:'Permanently delete rejected recipe',onclick:()=>deleteRejected(item.id)}));
       document.querySelector('#dialog-content').replaceChildren(node('div',{class:'detail'},[main,side]));}
     function showReject(){const wrap=document.querySelector('#reason-wrap');wrap.hidden=false;const actions=document.querySelector('.actions');actions.replaceChildren(node('button',{class:'confirm-reject',type:'button',text:'Confirm rejection',onclick:()=>moderate('reject')}),node('button',{class:'approve',type:'button',text:'Cancel',onclick:()=>renderDetail(state.selected)}));document.querySelector('#rejection-reason').focus();}
-    async function moderate(action){const notes=document.querySelector('#moderator-notes')?.value.trim()||undefined;const reason=document.querySelector('#rejection-reason')?.value.trim()||undefined;for(const button of document.querySelectorAll('.actions button'))button.disabled=true;try{await request('/api/admin/community/submissions/'+encodeURIComponent(state.selected.id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,moderatorNotes:notes,rejectionReason:reason})});dialog.close();toast(action==='approve'?'Recipe approved and published.':'Recipe rejected.');await load();}catch(error){toast(error.message,true);for(const button of document.querySelectorAll('.actions button'))button.disabled=false;}}
+    async function moderate(action){
+      if(action==='approve'&&state.selected.aiModeration.flagged&&!confirm('Override safety findings and publish the complete recipe?'))return;
+      const notes=document.querySelector('#moderator-notes')?.value.trim()||undefined;const reason=document.querySelector('#rejection-reason')?.value.trim()||undefined;for(const button of document.querySelectorAll('.actions button'))button.disabled=true;try{await request('/api/admin/community/submissions/'+encodeURIComponent(state.selected.id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,moderatorNotes:notes,rejectionReason:reason})});dialog.close();toast(action==='approve'?'Recipe approved and published.':'Recipe rejected.');await load();}catch(error){toast(error.message,true);for(const button of document.querySelectorAll('.actions button'))button.disabled=false;}}
     async function deletePublished(recipeId){if(!confirm('Delete this published recipe? It will disappear from the public feed and any pending updates will be rejected.'))return;const button=document.querySelector('.delete-published');if(button)button.disabled=true;try{await request('/api/admin/community/recipes/'+encodeURIComponent(recipeId),{method:'DELETE'});dialog.close();toast('Published recipe deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
     async function deleteRejected(submissionId){if(!confirm('Permanently delete this rejected recipe? This removes its submission and moderation record and cannot be undone.'))return;const button=document.querySelector('.delete-rejected');if(button)button.disabled=true;try{await request('/api/admin/community/submissions/'+encodeURIComponent(submissionId),{method:'DELETE'});dialog.close();toast('Rejected recipe permanently deleted.');await load();}catch(error){toast(error.message,true);if(button)button.disabled=false;}}
-    document.querySelectorAll('[data-status]').forEach(button=>button.addEventListener('click',()=>{state.status=button.dataset.status;document.querySelectorAll('[data-status]').forEach(item=>item.classList.toggle('active',item===button));document.querySelector('#page-title').textContent=button.dataset.label;load();}));
-    document.querySelector('#refresh').addEventListener('click',()=>load());document.querySelector('#load-more').addEventListener('click',()=>load({append:true,cursor:state.nextCursor}));document.querySelector('#dialog-close').addEventListener('click',()=>dialog.close());dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});load();`;
+    document.querySelectorAll('[data-status]').forEach(button=>button.addEventListener('click',()=>{state.status=button.dataset.status;document.querySelectorAll('[data-status]').forEach(item=>item.classList.toggle('active',item===button));document.querySelector('#page-title').textContent=button.dataset.label;$('#pending-tools').hidden=state.status!=='pending';reset();}));
+    for(const [value,text] of Object.entries(labels))$('#filter').append(node('option',{value,text:value==='all'?'All pending':text}));
+    $('#filter').onchange=$('#sort').onchange=reset;
+    let debounce;
+    $('#search').oninput=()=>{clearTimeout(debounce);debounce=setTimeout(reset,350)};
+    $('#refresh').onclick=()=>load();
+    $('#select').onclick=()=>{state.items.filter(eligible).forEach(i=>chosen.add(i.id));sync()};
+    $('#clear').onclick=()=>{chosen.clear();sync()};
+    $('#approve').onclick=()=>publish(state.items.filter(i=>chosen.has(i.id)));
+    $('#load-more').onclick=()=>{previous.push(cursor);load(state.nextCursor)};
+    $('#back').onclick=()=>load(previous.pop());
+    dialog.addEventListener('close',()=>detailId++);
+    document.querySelector('#dialog-close').addEventListener('click',()=>dialog.close());dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});load();`;
 }
 
-export function adminPageResponse(options: { testAdminHeader?: boolean } = {}): Response {
+export function adminPageResponse(options: { allowProductionPhotos?: boolean; testAdminHeader?: boolean } = {}): Response {
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const testAdminHeader = options.testAdminHeader === true;
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${ADMIN_TITLE}</title><style nonce="${nonce}">${adminStyles()}</style></head>
 <body><div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark" aria-hidden="true">🍸</div><div><strong>YourBar</strong><span>Community moderation</span></div></div><p class="nav-label">Submissions</p><nav class="nav" aria-label="Submission status"><button class="active" data-status="pending" data-label="Review queue"><span>Review queue</span><span class="count" data-count="pending">—</span></button><button data-status="approved" data-label="Approved recipes"><span>Approved</span><span class="count" data-count="approved">—</span></button><button data-status="rejected" data-label="Rejected recipes"><span>Rejected</span><span class="count" data-count="rejected">—</span></button></nav><div class="sidebar-foot">Protected moderation workspace.<br>Administrator access is verified by Cloudflare Access.</div></aside>
-<main><header class="topbar"><div><p class="eyebrow">Community recipes</p><h1 id="page-title">Review queue</h1><p class="subtitle">Review community submissions before they appear in YourBar.</p></div><button class="refresh" id="refresh" type="button">↻ Refresh</button></header><div class="status" id="status-line" aria-live="polite"></div><section class="grid" id="grid" aria-label="Recipe submissions"></section><div class="pager"><button id="load-more" type="button" hidden>Load more</button></div></main></div>
-<dialog id="review-dialog" aria-labelledby="dialog-title"><div class="dialog-head"><strong id="dialog-title">Recipe review</strong><button class="close" id="dialog-close" type="button" aria-label="Close">×</button></div><div id="dialog-content"></div></dialog><div class="toast" id="toast" role="status" aria-live="polite"></div><script nonce="${nonce}">window.__YOURBAR_ADMIN_CONFIG__={testAdminHeader:${testAdminHeader ? "true" : "false"}};${adminScript()}</script></body></html>`;
+<main><header class="topbar"><div><p class="eyebrow">Community recipes</p><h1 id="page-title">Review queue</h1><p class="subtitle">Review community submissions before they appear in YourBar.</p></div><button class="refresh" id="refresh" type="button">↻ Refresh</button></header><div class="tools"><input type="search" id="search" aria-label="Search by cocktail or author" placeholder="Cocktail or author" maxlength="200">
+<select id="sort" aria-label="Sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="safety">Safety concerns first</option></select></div>
+<div id="pending-tools"><div id="summary" class="tools"></div>
+<div class="tools"><select id="filter" aria-label="Filter pending submissions"></select><button id="select">Select eligible</button><span id="selected"></span><button id="clear">Clear</button><button id="approve">Approve selected</button></div></div>
+<div id="report" role="status"></div><div class="status" id="status-line" aria-live="polite"></div><section class="grid" id="grid" aria-label="Recipe submissions"></section><div class="pager"><button id="back" hidden>Previous</button><button id="load-more" type="button" hidden>Next</button></div></main></div>
+<dialog id="review-dialog" aria-labelledby="dialog-title"><div class="dialog-head"><strong id="dialog-title">Recipe review</strong><button class="close" id="dialog-close" type="button" aria-label="Close">×</button></div><div id="dialog-content"></div></dialog><div class="toast" id="toast" role="status" aria-live="polite"></div><script nonce="${nonce}">window.__YOURBAR_ADMIN_CONFIG__={allowProductionPhotos:${!!options.allowProductionPhotos},testAdminHeader:${testAdminHeader ? "true" : "false"}};${adminScript()}</script></body></html>`;
   return new Response(html, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self' https: data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'${options.allowProductionPhotos ? " https://api.yourbar.app" : ""}; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",

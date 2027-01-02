@@ -592,6 +592,37 @@ Follow-up filters not yet implemented: `minAverageRating` / `ratingBuckets`.
 
 The Worker serves a responsive moderation workspace at `/admin` on the same origin as the API. It supports pending, approved, and rejected queues, full recipe review, moderator notes, approval, rejection with an optional reason, pagination, and responsive mobile layouts. Update submissions are marked separately and show the changed fields side by side against the currently published recipe. The page uses the protected `/api/admin/community/*` endpoints and does not contain administrator credentials or secrets.
 
+#### Reviewing a queue
+
+Open **Review queue** after signing in. Counts cover the entire pending queue, independent of search and pagination. Click a count to filter, or choose historical findings, new recipes or updates in the menu. Search matches part of the cocktail name or author login across the selected queue. SQLite case folding is limited to ASCII. Sort by date or put current and historical concerns first. Opening and closing details preserves the page.
+
+| Filter | Meaning |
+| --- | --- |
+| Pending | Every submission awaiting a human decision |
+| AI clear | Completed screening without a current or historical concern or outstanding video |
+| Flagged | Current or earlier findings on this revision, even during errors or retries |
+| Historical findings | Evidence retained from a previous attempt |
+| Incomplete | Partial screening or an otherwise clear recipe awaiting video review |
+| Not screened | No current screening result or screening disabled |
+| Processing | Screening in progress, including expired attempts awaiting intervention |
+| Errors | Failed attempt or unavailable moderation storage |
+| Video review | Any submitted video, including unsupported and unresolved URLs |
+
+Counts overlap. Review hidden photos explicitly. Only canonical local image paths and explicitly enabled production photos can load. Inspect video links manually. Approval publishes the entire recipe including its video. Category scores are provider signals and cannot establish safety.
+
+**Run screening** or **Retry screening** schedules a single attempt when allowed. Keep the detail open during the roughly 30-second status check. After timeout or a waiting period, reopen the submission to check eligibility. Follow configuration or manual review guidance before continuing. Viewing, searching and refreshing do not start screening.
+
+**Approve** on a card and **Approve selected** require confirmation. Both are limited to new pending recipes with clear text and all required photos screened, no errors, current or historical findings, video or unresolved checks. Select up to eight eligible recipes on the current page. Changing pages clears selection. Review individual failures before selecting again. Use full review for updates, exceptions, notes or rejection. Review changes against the live recipe and explicitly confirm any safety override. All decisions remain manual.
+
+#### Administrator API and testing
+
+- Add `dashboard=1` to `GET /api/admin/community/submissions` for `counts` and paginated results. Pass `q` (up to 200 characters), `sort=newest|oldest|safety`, and `filter=all|clear|flagged|historical|incomplete|pending|processing|error|video|create|update`. Here `pending` as a filter means not screened. Reuse cursors only with the same parameters.
+- Send `POST /api/admin/community/submissions/bulk-approve` with `{"items":[{"id":"…","recipeChecksum":"…","approvalVersion":"…"}]}`. Use the current `aiModeration.approvalVersion` from the admin response. Each item is checked against fresh state and published in its own D1 batch. Inspect each entry in `results` for `id`, `approved` and optional `reason`.
+- Run `npm ci` and `npm run check` with Node 24. For an optional offline browser check, install Python Playwright and Chromium, then run `python test/dashboard-browser.py` after the build. Pass an existing screenshot directory as the first argument to capture both layouts. Browser traffic is intercepted and the provider tests use mocks.
+- For a later authorized staging deployment, verify the existing Phase 1 bindings and Access policy, run `npm run validate:staging`, and preserve the staging flags using the staging deployment command below. Phase 2 adds no migration or secret. Verify counts and read-only detail views through Access before testing publication with staging fixtures.
+
+#### Managing reviewed submissions
+
 Administrators can delete an approved publication from its review detail. Deletion is implemented as a soft delete: the recipe status becomes `hidden`, so it immediately disappears from public list/detail/save/rating endpoints and from the admin **Approved recipes** list, while its payload, ratings, saves, and moderation history remain available for operational recovery. Any pending update targeting the deleted publication is rejected in the same D1 batch so a later approval cannot accidentally republish it. Repeating the delete request is idempotent and returns `alreadyDeleted: true`. The Approved recipes list represents current published recipes rather than the full approval-event history, so after an update is approved it shows only the latest active revision.
 
 Rejected submissions can be permanently deleted from their review detail. `DELETE /api/admin/community/submissions/:id` is allowed only when the submission status is `rejected`; pending or approved submissions return `409 conflict`. Permanent deletion removes both the rejected submission and its associated `admin_moderation_events` records, then removes the card from the Rejected recipes list. This operation cannot be undone.

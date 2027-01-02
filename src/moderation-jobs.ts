@@ -122,6 +122,12 @@ function summary(row: Revision, stored: Job | undefined, detail: boolean, fallba
   const status = attemptStatus === "clear" ? historicalFindings.length ? "flagged" : video ? "incomplete" : "clear"
     : attemptStatus;
   return {
+    approvalVersion: job && row.status === "pending" && status === "clear" && job.completed_at &&
+      textScreened && !currentFlagged && !reasons.size && imagesExpected === imagesChecked &&
+      imagesExpected === content(recipe).images.length && checks.length === imagesExpected + 1 &&
+      checks.every(c => !c.error && c.verdict?.flagged === false && !Object.values(c.verdict.categories).some(Boolean)) &&
+      Array.from({ length: imagesExpected }, (_, i) => "image:" + i).every(key => checks.some(c => c.item === key))
+      ? job.attempt + ":" + job.completed_at : null,
     status, attemptStatus, provider: job?.provider, model: job?.model, dryRun: job ? !!job.dry_run : undefined,
     textScreened, textStatus: text?.verdict?.flagged ? "flagged" : textScreened ? "clear" : text?.error ? "error" : attemptStatus,
     imagesExpected, imagesChecked, allImagesScreened: imagesExpected === imagesChecked,
@@ -135,7 +141,7 @@ function summary(row: Revision, stored: Job | undefined, detail: boolean, fallba
     requiresManualReview: true, reviewReasons: [...reasons],
     completedAt: job?.completed_at ?? null, errorCode, retryAfter: job?.retry_after ?? null, stale,
     retryAction, canRetry: retryAction === "retry",
-    ...(detail ? { checks, attempt: job?.attempt, policy: job?.policy, updatedAt: job?.updated_at, videoId: video?.id } : {}),
+    ...(detail ? { checks, attempt: job?.attempt, policy: job?.policy, updatedAt: job?.updated_at, videoId: video?.id, videoUrl: video?.normalizedUrl } : {}),
   };
 }
 
