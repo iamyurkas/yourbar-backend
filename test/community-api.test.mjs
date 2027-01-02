@@ -137,6 +137,7 @@ class MemoryD1 {
 function kv() { return { async get() { return null; }, async put() {}, async delete() {} }; }
 function env(database, overrides = {}) { return { RECIPE_SHARES: kv(), YOURBAR_DB: database, COMMUNITY_FEATURE_ENABLED: 'true', COMMUNITY_SUBMISSIONS_ENABLED: 'true', COMMUNITY_ADMIN_ENABLED: 'true', COMMUNITY_PUBLIC_FEED_ENABLED: 'true', AUTH_TEST_MODE: 'true', PUBLIC_BASE_URL: 'https://staging-api.yourbar.app', ...overrides }; }
 function userHeaders(extra = {}) { return { 'Content-Type': 'application/json', 'X-Test-User-Id': 'user-1', 'X-Test-User-Email': 'user@example.com', ...extra }; }
+function voterHeaders() { return userHeaders({ 'X-Test-User-Id': 'reader', 'X-Test-User-Email': 'reader@example.com' }); }
 async function api(database, path, init = {}) { return handleRequest(new Request(`https://staging-api.yourbar.app${path}`, init), env(database)); }
 async function submit(database, payload = richPayload) {
   const response = await api(database, '/api/community/submissions', { method: 'POST', headers: userHeaders(), body: JSON.stringify({ googleLogin: 'author@gmail.com', payload }) });
@@ -385,7 +386,7 @@ test('approved admin queue shows only the current published revision', async () 
   const updateId = (await update.json()).id;
   await moderate(database, updateId, 'approve');
 
-  await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: userHeaders(), body: JSON.stringify({ rating: 5 }) });
+  await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: voterHeaders(), body: JSON.stringify({ rating: 5 }) });
   const queue = await api(database, '/api/admin/community/submissions?status=approved', {
     headers: userHeaders({ 'X-Test-Admin': 'true' }),
   });
@@ -421,10 +422,10 @@ test('save is authenticated, idempotent, personalized, and returns mobile import
 
 test('rating create, update, delete maintains aggregates and personalization', async () => {
   const database = new MemoryD1(); const created = await submit(database); const approved = await moderate(database, created.id, 'approve'); const recipeId = (await approved.json()).recipeId;
-  const invalid = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: userHeaders(), body: JSON.stringify({ rating: 6 }) }); assert.equal(invalid.status, 400);
-  const create = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: userHeaders(), body: JSON.stringify({ rating: 5 }) }); assert.deepEqual(await create.json(), { ratingCount: 1, ratingSum: 5, averageRating: 5, currentUserRating: 5 });
-  const update = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: userHeaders(), body: JSON.stringify({ rating: 3 }) }); assert.deepEqual(await update.json(), { ratingCount: 1, ratingSum: 3, averageRating: 3, currentUserRating: 3 });
-  const remove = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'DELETE', headers: userHeaders() }); assert.deepEqual(await remove.json(), { ratingCount: 0, ratingSum: 0, averageRating: 0, currentUserRating: null });
+  const invalid = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: voterHeaders(), body: JSON.stringify({ rating: 6 }) }); assert.equal(invalid.status, 400);
+  const create = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: voterHeaders(), body: JSON.stringify({ rating: 5 }) }); assert.deepEqual(await create.json(), { ratingCount: 1, ratingSum: 5, averageRating: 5, currentUserRating: 5 });
+  const update = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: voterHeaders(), body: JSON.stringify({ rating: 3 }) }); assert.deepEqual(await update.json(), { ratingCount: 1, ratingSum: 3, averageRating: 3, currentUserRating: 3 });
+  const remove = await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'DELETE', headers: voterHeaders() }); assert.deepEqual(await remove.json(), { ratingCount: 0, ratingSum: 0, averageRating: 0, currentUserRating: null });
 });
 
 test('approved update keeps recipe id, ratings, saves, and old recipe public until approval', async () => {
@@ -433,7 +434,7 @@ test('approved update keeps recipe id, ratings, saves, and old recipe public unt
   const firstApproval = await moderate(database, created.id, 'approve');
   const recipeId = (await firstApproval.json()).recipeId;
   await api(database, `/api/community/recipes/${recipeId}/save`, { method: 'POST', headers: userHeaders() });
-  await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: userHeaders(), body: JSON.stringify({ rating: 5 }) });
+  await api(database, `/api/community/recipes/${recipeId}/rating`, { method: 'PUT', headers: voterHeaders(), body: JSON.stringify({ rating: 5 }) });
   const original = await api(database, `/api/community/recipes/${recipeId}`);
   const originalBody = await original.json();
   const updatedPayload = { ...richPayload, recipe: { ...richPayload.recipe, name: 'Updated Garden Daiquiri', description: 'A newly moderated description.' } };
@@ -459,7 +460,7 @@ test('approved update keeps recipe id, ratings, saves, and old recipe public unt
   assert.equal(afterBody.ratingCount, 1);
   assert.equal(afterBody.ratingSum, 5);
   assert.equal(afterBody.saveCount, 1);
-  assert.equal(afterBody.currentUserRating, 5);
+  assert.equal(afterBody.currentUserRating, null);
   assert.equal(afterBody.isSavedByCurrentUser, true);
 });
 
@@ -518,4 +519,21 @@ test('staging unverified mode uses Google login header for save and personalizat
   assert.equal(saved.status, 200);
   const detail = await handleRequest(new Request(`https://staging-api.yourbar.app/api/community/recipes/${recipeId}`, { headers }), env(database, { AUTH_TEST_MODE: 'false', COMMUNITY_USER_AUTH_MODE: 'unverified' }));
   assert.equal((await detail.json()).isSavedByCurrentUser, true);
+});
+
+test('author votes are rejected by user ID or normalized login, including legacy recipes', async () => {
+  const db = new MemoryD1();
+  const created = await submit(db);
+  const { recipeId } = await (await moderate(db, created.id, 'approve')).json();
+  const vote = headers => api(db, `/api/community/recipes/${recipeId}/rating`, {
+    method: 'PUT', headers, body: JSON.stringify({ rating: 3 }),
+  });
+  assert.equal((await vote(voterHeaders())).status, 200);
+  const blocked = await vote(userHeaders());
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json()).error.code, 'author_rating_forbidden');
+  db.recipes.get(recipeId).author_user_id = null;
+  assert.equal((await vote(userHeaders({ 'X-Test-User-Email': 'Author@GMAIL.com' }))).status, 403);
+  assert.equal(db.ratings.size, 1);
+  assert.equal(db.recipes.get(recipeId).rating_sum, 3);
 });
