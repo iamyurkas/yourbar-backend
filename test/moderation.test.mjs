@@ -82,6 +82,11 @@ function setup(t, respond = (_, init) => verdict(false, inputType(init)), migrat
     return submissions + '/' + res.data.id;
   }
   return { submit, env, sql, calls, api, migrate, drain: () => Promise.all(tasks),
+    approve: async (path, acknowledge = false) => {
+      const { reviewVersion } = (await api(path)).data;
+      return api(path, 'PATCH', { action: 'approve', reviewVersion,
+        acknowledgedReviewVersion: acknowledge ? reviewVersion : undefined });
+    },
     detail: async path => (await api(path)).data.aiModeration,
     retry: (path, admin) => api(path + '/ai-moderation/retry', 'POST', undefined, admin) };
 }
@@ -109,7 +114,7 @@ test('multilingual text, privacy, duplicates, admin isolation, dry run and manua
     assert.ok([401, 403].includes(res.status));
     assert.doesNotMatch(JSON.stringify(res), /aiModeration|scores/);
   }
-  const approval = await f.api(path, 'PATCH', { action: 'approve' });
+  const approval = await f.approve(path);
   assert.equal(approval.status, 200);
   const update = await f.submit({ name: 'Update' }, { targetRecipeId: approval.data.recipeId });
   await f.drain();
@@ -128,7 +133,7 @@ test('flagged text remains pending with dry run off and can be approved', async 
   await f.drain();
   assert.equal((await f.detail(path)).status, 'flagged');
   assert.equal((await f.api(path)).data.status, 'pending');
-  assert.equal((await f.api(path, 'PATCH', { action: 'approve' })).status, 200);
+  assert.equal((await f.approve(path, true)).status, 200);
 });
 
 test('R2 and allowlisted remote photos, nested ingredient, deduplication and flagged image', async t => {
@@ -213,7 +218,7 @@ test('disabled before migration, D1 failure, migration on populated database and
   f.env.COMMUNITY_AI_MODERATION_ENABLED = 'false';
   const path = await f.submit();
   assert.equal((await f.detail(path)).status, 'disabled');
-  await f.api(path, 'PATCH', { action: 'approve' });
+  await f.approve(path);
   f.env.COMMUNITY_AI_MODERATION_ENABLED = 'true';
   const pending = await f.submit({ name: 'Another' });
   assert.equal((await f.detail(pending)).errorCode, 'storage_unavailable');
@@ -527,15 +532,213 @@ test('video updates preserve submitted URL, recipe checksum and public contract'
   const path = await f.submit();
   await f.drain();
   assert.equal((await f.detail(path)).videoStatus, 'not_applicable');
-  const approval = await f.api(path, 'PATCH', { action: 'approve' });
+  const approval = await f.approve(path);
   const update = await f.submit({ video: youtube }, { targetRecipeId: approval.data.recipeId });
   await f.drain();
   const row = (await f.api(update)).data;
   assert.equal(row.recipe.video, youtube);
   assert.equal(row.recipeChecksum, await recipeChecksum(row.recipe));
   assert.equal(row.aiModeration.videoStatus, 'pending_review');
-  assert.equal((await f.api(update, 'PATCH', { action: 'approve' })).status, 200);
+  assert.equal((await f.approve(update)).status, 200);
   const feed = (await f.api('/api/community/recipes')).data;
   assert.equal(feed.items[0].recipe.video, youtube);
   assert.doesNotMatch(JSON.stringify(feed), /historicalFindings|aiModeration|videoStatus/);
+});
+
+const dashboard = submissions + '?dashboard=1';
+const bulk = submissions + '/bulk-approve';
+const selection = ({ id, recipeChecksum, aiModeration }) => ({ id, recipeChecksum, approvalVersion: aiModeration.approvalVersion });
+
+test('dashboard totals, filters, search and ordering precede pagination and never schedule checks', async t => {
+  const f = setup(t);
+  for (const name of ['Breeze', 'Sour', 'Storm']) await f.submit({ name });
+  await f.submit({ name: 'Fizz', video: 'https://youtu.be/abcdefghijk' });
+  await f.drain();
+  const before = f.calls.length;
+  f.sql.exec(`UPDATE community_ai_moderation SET status='error', attempt=2,
+    findings_json='{"prior":{"category":"violence","attempt":1,"item":"text"}}'
+    WHERE submission_id=(SELECT id FROM community_submissions WHERE payload_json LIKE '%Storm%')`);
+  const page = (await f.api(dashboard+'&sort=safety&limit=1')).data;
+  assert.equal(page.counts.all,4);
+  assert.equal(page.counts.clear,2);
+  assert.equal(page.counts.flagged,1);
+  assert.equal(page.counts.error,1);
+  assert.equal(page.counts.video,1);
+  assert.equal(page.counts.incomplete,1);
+  assert.equal(page.items[0].recipe.name,'Storm');
+  assert.equal(selection(page.items[0]).approvalVersion,null);
+  const next = await f.api(dashboard+'&sort=safety&limit=1&cursor='+page.nextCursor);
+  assert.notEqual(next.data.items[0].recipe.name,'Storm');
+  assert.equal((await f.api(dashboard+'&filter=historical')).data.items.length,1);
+  assert.equal((await f.api(dashboard+'&q=bReEz&limit=1')).data.items[0].recipe.name,'Breeze');
+  assert.equal((await f.api(dashboard+'&q=test%40&filter=clear')).data.items.length,2);
+  const video = (await f.api(dashboard+'&filter=video')).data.items[0];
+  assert.equal(video.aiModeration.videoPlatform,'youtube');
+  assert.equal(selection(video).approvalVersion,null);
+  assert.equal(f.calls.length,before);
+});
+
+test('quick and bulk approval validate fresh checks, handle partial success and prevent replay', async t => {
+  const f = setup(t);
+  for (const name of ['Aperitif','Clover','Sour','Lemon']) await f.submit({ name, imageUrl: photo });
+  await f.drain();
+  const items = (await f.api(dashboard)).data.items.map(selection);
+  assert.ok(items.every(i=>i.approvalVersion));
+  assert.ok([401,403].includes((await f.api(bulk,'POST',{items},false)).status));
+  assert.equal((await f.api(bulk,'POST',{items:Array(9).fill(items[0])})).status,400);
+  f.sql.prepare("UPDATE community_ai_moderation SET attempt=attempt+1 WHERE submission_id=?").run(items[1].id);
+  f.sql.prepare("UPDATE community_ai_moderation SET images_checked=0 WHERE submission_id=?").run(items[2].id);
+  items[3].recipeChecksum = 'stale';
+  const result = await f.api(bulk,'POST',{items});
+  assert.deepEqual(result.data.results.map(r=>r.approved),[true,false,false,false]);
+  assert.equal((await f.api(bulk,'POST',{items:[items[0]]})).data.results[0].approved,false);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM admin_moderation_events').get().n,1);
+  assert.equal((await f.api(dashboard+'&status=approved')).data.items.length,1);
+});
+
+test('disabled and unmigrated dashboard remain read only for screening', async t=>{
+  const f=setup(t,undefined,false);
+  f.env.COMMUNITY_AI_MODERATION_ENABLED='false';
+  await f.submit();
+  assert.equal((await f.api(dashboard)).data.counts.pending,1);
+  f.env.COMMUNITY_AI_MODERATION_ENABLED='true';
+  const page=(await f.api(dashboard)).data;
+  assert.equal(page.counts.error,1);
+  assert.equal(selection(page.items[0]).approvalVersion,null);
+  assert.equal(f.calls.length,0);
+});
+
+test('a lost approval race writes neither a published recipe nor a moderation event', async t => {
+  const f = setup(t);
+  await f.submit();
+  await f.drain();
+  const item = selection((await f.api(dashboard)).data.items[0]);
+  const db = f.env.YOURBAR_DB;
+  const batch = db.batch;
+  db.batch = statements => {
+    f.sql.exec("UPDATE community_ai_moderation SET status='processing',attempt=attempt+1");
+    return batch(statements);
+  };
+  const result = await f.api(bulk,'POST',{ items: [item] });
+  assert.equal(result.data.results[0].approved,false);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM admin_moderation_events').get().n,0);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM community_recipes').get().n,0);
+  assert.equal(f.sql.prepare('SELECT status FROM community_submissions').get().status,'pending');
+});
+
+test('clear updates cannot use the approval shortcut', async t => {
+  const f = setup(t);
+  const path = await f.submit();
+  await f.drain();
+  const approval = await f.approve(path);
+  await f.submit({ name: 'Proposed' }, { targetRecipeId: approval.data.recipeId });
+  await f.drain();
+  const update = selection((await f.api(dashboard+'&filter=update')).data.items[0]);
+  assert.equal((await f.api(bulk,'POST',{items:[update]})).data.results[0].approved,false);
+  assert.equal(f.sql.prepare("SELECT json_extract(payload_json,'$.recipe.name') name FROM community_recipes").get().name,'Лимон');
+});
+
+test('current safety evidence stays visible and blocks shortcuts on incomplete checks', async t => {
+  const f = setup(t,()=>verdict(true));
+  await f.submit({ imageUrl: 'https://example.com/photo.jpg' });
+  await f.drain();
+  const page=(await f.api(dashboard+'&filter=flagged')).data;
+  assert.equal(page.counts.incomplete,1);
+  assert.equal(page.items[0].aiModeration.currentFlagged,true);
+  const item=selection(page.items[0]);
+  assert.equal(item.approvalVersion,null);
+  item.approvalVersion='forged';
+  assert.equal((await f.api(bulk,'POST',{items:[item]})).data.results[0].approved,false);
+});
+
+test('manual approval binds an explicit safety override to the latest completed review', async t => {
+  const f = setup(t, (_, init, n) => verdict(n === 2, inputType(init)));
+  f.env.RECIPE_IMAGES.get = () => null;
+  const path = await f.submit({ imageUrl: photo });
+  await f.drain();
+  const before = (await f.api(path)).data;
+  assert.ok(!before.aiModeration.currentFlagged);
+  assert.equal((await f.retry(path)).status, 202);
+  await f.drain();
+  const current = (await f.api(path)).data;
+  assert.equal(current.aiModeration.currentFlagged,true);
+  const decide = (reviewVersion, acknowledgedReviewVersion) =>
+    f.api(path,'PATCH',{action:'approve',reviewVersion,acknowledgedReviewVersion});
+  assert.equal((await decide()).status,409);
+  assert.equal((await decide(before.reviewVersion,before.reviewVersion)).status,409);
+  assert.equal((await decide(current.reviewVersion)).status,409);
+  assert.equal((await decide(current.reviewVersion,before.reviewVersion)).status,409);
+  f.env.RECIPE_IMAGES.get = () => object();
+  await f.retry(path);
+  await f.drain();
+  const historical = (await f.api(path)).data;
+  assert.equal(historical.aiModeration.historicalFindings.length,1);
+  assert.equal((await decide(current.reviewVersion,current.reviewVersion)).status,409);
+  assert.equal((await decide(historical.reviewVersion,current.reviewVersion)).status,409);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM admin_moderation_events').get().n,0);
+  assert.equal((await decide(historical.reviewVersion,historical.reviewVersion)).status,200);
+});
+
+test('manual approval blocks an active attempt even with its latest review version', async t => {
+  let finish;
+  const f = setup(t, () => new Promise(resolve => { finish = resolve; }));
+  const path = await f.submit();
+  assert.equal((await f.detail(path)).screeningActive,true);
+  assert.equal((await f.approve(path,true)).status,409);
+  finish(verdict(true));
+  await f.drain();
+  assert.equal((await f.approve(path)).status,409);
+  assert.equal((await f.approve(path,true)).status,200);
+});
+
+test('a new finding between approval validation and the D1 batch prevents publication', async t => {
+  const f = setup(t);
+  const path = await f.submit();
+  await f.drain();
+  const db = f.env.YOURBAR_DB;
+  const batch = db.batch;
+  db.batch = statements => {
+    f.sql.exec(`UPDATE community_ai_moderation SET findings_json='{"prior":{"attempt":0,"category":"violence","item":"text"}}'`);
+    return batch(statements);
+  };
+  assert.equal((await f.approve(path)).status,409);
+  assert.equal(f.sql.prepare('SELECT status FROM community_submissions').get().status,'pending');
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM community_recipes').get().n,0);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM admin_moderation_events').get().n,0);
+});
+
+for (const [winner, loser] of [['approve','reject'],['reject','approve'],['reject','reject']]) {
+  test(`concurrent ${winner} beats ${loser} with exactly one matching audit event`, async t => {
+    const f = setup(t);
+    const path = await f.submit();
+    await f.drain();
+    const { reviewVersion } = (await f.api(path)).data;
+    const db = f.env.YOURBAR_DB;
+    const batch = db.batch;
+    const decide = (action, moderatorNotes) => f.api(path,'PATCH',{action,reviewVersion,moderatorNotes});
+    // Both requests read pending. Commit the winner immediately before the loser's batch.
+    db.batch = async statements => {
+      db.batch = batch;
+      assert.equal((await decide(winner,'winner')).status,200);
+      return batch(statements);
+    };
+    assert.equal((await decide(loser,'loser')).status,409);
+    const events = f.sql.prepare('SELECT action,moderator_notes FROM admin_moderation_events').all();
+    assert.equal(events.length,1);
+    assert.equal(events[0].action,winner);
+    assert.equal(events[0].moderator_notes,'winner');
+    assert.equal(f.sql.prepare('SELECT status FROM community_submissions').get().status,winner==='approve'?'approved':'rejected');
+    assert.equal(f.sql.prepare('SELECT count(*) n FROM community_recipes').get().n,Number(winner==='approve'));
+  });
+}
+
+test('disabling new screenings cannot bypass an existing safety finding', async t => {
+  const f = setup(t, () => verdict(true));
+  const path = await f.submit();
+  await f.drain();
+  f.env.COMMUNITY_AI_MODERATION_ENABLED = 'false';
+  assert.equal((await f.detail(path)).flagged, true);
+  assert.equal((await f.approve(path)).status, 409);
+  assert.equal((await f.approve(path, true)).status, 200);
+  assert.equal(f.calls.length, 1);
 });

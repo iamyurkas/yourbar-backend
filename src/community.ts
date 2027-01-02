@@ -1,5 +1,6 @@
-import { retry, schedule, summaries, type Background } from "./moderation-jobs.js";
-import type { ModerationEnv } from "./moderation.js";
+import { dashboardPage, dashboardQuery } from "./dashboard.js";
+import { manualReview, retry, schedule, summaries, type Background } from "./moderation-jobs.js";
+import { model, policy, type ModerationEnv } from "./moderation.js";
 import { AuthError, getOptionalUser, requireAdmin, requireUser, type AuthEnv, type AuthenticatedUser } from "./auth.js";
 import type { D1Database } from "./d1.js";
 import { isJsonContentType, jsonError, jsonResponse } from "./http.js";
@@ -247,25 +248,33 @@ async function listSubmissions(url: URL, database: D1Database, env: CommunityEnv
   const status = url.searchParams.get("status") ?? "pending";
   if (!SUBMISSION_STATUSES.has(status)) return jsonError("validation_failed", "status must be pending, approved, or rejected", 400);
   const limit = positiveLimit(url.searchParams.get("limit"));
-  const fingerprint = `admin:${status}:${limit}`;
+  const dashboard = url.searchParams.has("dashboard");
+  const query = dashboardQuery(url.searchParams);
+  if (!query) return jsonError("validation_failed", "Invalid dashboard query", 400);
+  const fingerprint = `admin:${status}:${limit}` + (dashboard ? encodeURIComponent(JSON.stringify(query)) : "");
   const offset = decodeCursor(url.searchParams.get("cursor"), fingerprint);
   if (offset instanceof Response) return offset;
-  const result = status === "approved"
+  const page = dashboard ? await dashboardPage<SubmissionRow>(database, enabled(env.COMMUNITY_AI_MODERATION_ENABLED), status, query, limit, offset) : null;
+  const result = page ?? (status === "approved"
     ? await database.prepare(`SELECT s.* FROM community_submissions s
       INNER JOIN community_recipes r ON r.submission_id = s.id
       WHERE s.status = 'approved' AND r.status = 'published'
       ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?`).bind(limit + 1, offset).all<SubmissionRow>()
     : await database.prepare("SELECT * FROM community_submissions WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?")
-      .bind(status, limit + 1, offset).all<SubmissionRow>();
+      .bind(status, limit + 1, offset).all<SubmissionRow>());
   const rows = result.results ?? [];
   const pageRows = rows.slice(0, limit);
   const ai = await summaries(env, database, pageRows);
-  const approvedTargets = status === "approved"
-    ? await Promise.all(pageRows.map((row) => database.prepare("SELECT * FROM community_recipes WHERE submission_id = ?").bind(row.id).first<RecipeRow>()))
-    : [];
+  const targets = new Map<string, RecipeRow>();
+  if (status === "approved" && pageRows.length) {
+    const result = await database.prepare(`SELECT * FROM community_recipes WHERE submission_id IN (${pageRows.map(() => "?").join(",")})`)
+      .bind(...pageRows.map(row => row.id)).all<RecipeRow>();
+    for (const target of result.results ?? []) targets.set(target.submission_id, target);
+  }
   const hasMore = rows.length > limit;
   return jsonResponse({
-    items: pageRows.map((row, index) => ({ ...submissionDto(row, true, approvedTargets[index] ?? null), aiModeration: ai.get(row.id) })),
+    counts: page?.counts,
+    items: pageRows.map(row => ({ ...submissionDto(row, true, targets.get(row.id) ?? null), aiModeration: ai.get(row.id) })),
     nextCursor: hasMore ? encodeCursor(offset + limit, fingerprint) : null,
   });
 }
@@ -276,8 +285,8 @@ async function getSubmission(submissionId: string, database: D1Database, env: Co
   const target = row.target_recipe_id
     ? await database.prepare("SELECT * FROM community_recipes WHERE id = ?").bind(row.target_recipe_id).first<RecipeRow>()
     : await database.prepare("SELECT * FROM community_recipes WHERE submission_id = ?").bind(row.id).first<RecipeRow>();
-  const ai = await summaries(env, database, [row], true);
-  return jsonResponse({ ...submissionDto(row, true, target), aiModeration: ai.get(row.id) });
+  const review = await manualReview(env, database, row);
+  return jsonResponse({ ...submissionDto(row, true, target), aiModeration: review.ai, reviewVersion: review.reviewVersion });
 }
 
 async function deletePublishedRecipe(database: D1Database, recipeId: string, adminId: string): Promise<Response> {
@@ -319,13 +328,57 @@ async function moderate(request: Request, env: CommunityEnv, database: D1Databas
   const reason = typeof body.rejectionReason === "string" ? body.rejectionReason.slice(0, 2000) : null;
   const eventId = id("audit");
   if (body.action === "reject") {
-    await database.batch([
+    const writes = await database.batch([
       database.prepare("UPDATE community_submissions SET status = 'rejected', rejection_reason = ?, moderator_notes = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'pending'").bind(reason, notes, now, adminId, submissionId),
-      database.prepare("INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason) VALUES (?, ?, ?, 'reject', ?, NULL, ?, ?)").bind(eventId, adminId, now, submissionId, notes, reason),
+      database.prepare("INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason) SELECT ?, ?, ?, 'reject', ?, NULL, ?, ? WHERE changes()=1").bind(eventId, adminId, now, submissionId, notes, reason),
     ]);
+    if (writes[0]?.meta?.changes !== 1) return jsonError("conflict", "Another moderator already reviewed this submission", 409);
     const updated = { ...row, status: "rejected" as const, rejection_reason: reason, moderator_notes: notes, reviewed_at: now, reviewed_by: adminId };
     return jsonResponse(submissionDto(updated, true));
   }
+  const review = await manualReview(env, database, row);
+  if (body.reviewVersion !== review.reviewVersion || review.ai.screeningActive)
+    return jsonError("conflict", "Screening is active or the review changed. Refresh before approving.", 409);
+  if (review.ai.flagged && body.acknowledgedReviewVersion !== review.reviewVersion)
+    return jsonError("conflict", "Acknowledge safety findings for this review before approving", 409);
+  return approve(database, row, adminId, notes, { review });
+}
+
+async function bulkApprove(request: Request, env: CommunityEnv, database: D1Database, adminId: string) {
+  const body = await jsonBody(request, env);
+  if (body instanceof Response) return body;
+  if (!object(body) || !Array.isArray(body.items) || !body.items.length || body.items.length > 8 ||
+      !body.items.every(i => object(i) && typeof i.id === "string" && typeof i.recipeChecksum === "string" &&
+        typeof i.approvalVersion === "string") || new Set(body.items.map(i => i.id)).size !== body.items.length)
+    return jsonError("validation_failed", "Select 1 to 8 distinct submissions with their review versions", 400);
+  const ids = body.items.map(i => i.id);
+  const rows = (await database.prepare(`SELECT * FROM community_submissions WHERE id IN (${ids.map(() => "?").join(",")})`)
+    .bind(...ids).all<SubmissionRow>()).results ?? [];
+  const ai = await summaries(env, database, rows);
+  const results = [];
+  for (const item of body.items) {
+    const row = rows.find(r => r.id === item.id);
+    const version = ai.get(item.id)?.approvalVersion;
+    if (!row || row.target_recipe_id || !version || version !== item.approvalVersion ||
+        row.recipe_checksum !== item.recipeChecksum || await recipeChecksum(JSON.parse(row.payload_json).recipe) !== row.recipe_checksum) {
+      results.push({ id: item.id, approved: false, reason: "Changed or ineligible" });
+      continue;
+    }
+    try {
+      const response = await approve(database, row, adminId, null, { version });
+      results.push({ id: item.id, approved: response.ok, reason: response.ok ? undefined : "Review changed" });
+    } catch { results.push({ id: item.id, approved: false, reason: "Publication failed" }); }
+  }
+  return jsonResponse({ results });
+}
+
+async function approve(database: D1Database, row: SubmissionRow, adminId: string, notes: string | null,
+  decision: { version: string } | { review: Awaited<ReturnType<typeof manualReview>> }) {
+  const version = "version" in decision ? decision.version : undefined;
+  const review = "review" in decision ? decision.review : undefined;
+  const submissionId = row.id;
+  const eventId = id("audit");
+  const now = new Date().toISOString();
   const payload = parseJson<RecipeSharePayloadV1>(row.payload_json);
   const search = searchable(payload);
   const targetRecipe = row.target_recipe_id
@@ -339,19 +392,36 @@ async function moderate(request: Request, env: CommunityEnv, database: D1Databas
   const recipeMutation = targetRecipe
     ? database.prepare(`UPDATE community_recipes SET submission_id = ?, author_user_id = ?, author_google_login = ?, payload_json = ?,
       recipe_checksum = ?, status = 'published', name_normalized = ?, search_tokens_json = ?, tag_ids_json = ?,
-      method_ids_json = ?, updated_at = ? WHERE id = ? AND recipe_checksum = ?`)
+      method_ids_json = ?, updated_at = ? WHERE id = ? AND recipe_checksum = ? AND changes()=1`)
       .bind(submissionId, row.submitter_user_id, row.author_google_login, row.payload_json, row.recipe_checksum, search.name, JSON.stringify(search.tokens),
         JSON.stringify(search.tags), JSON.stringify(search.methods), now, recipeId, row.base_recipe_checksum)
     : database.prepare(`INSERT INTO community_recipes
       (id, submission_id, author_user_id, author_google_login, payload_json, recipe_checksum, status, name_normalized, search_tokens_json, tag_ids_json, method_ids_json, random_key, published_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?)`)
+      SELECT ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ? WHERE changes()=1`)
       .bind(recipeId, submissionId, row.submitter_user_id, row.author_google_login, row.payload_json, row.recipe_checksum, search.name, JSON.stringify(search.tokens),
         JSON.stringify(search.tags), JSON.stringify(search.methods), randomKey(), now, now);
-  await database.batch([
-    database.prepare("UPDATE community_submissions SET status = 'approved', moderator_notes = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'pending'").bind(notes, now, adminId, submissionId),
+  // D1 batches are transactional. Chain each write to the preceding change so a
+  // lost compare-and-swap cannot publish or create an audit event.
+  const guard = version ? ` AND target_recipe_id IS NULL AND EXISTS (
+    SELECT 1 FROM community_ai_moderation a WHERE a.submission_id=community_submissions.id
+    AND a.recipe_checksum=community_submissions.recipe_checksum AND a.status='clear'
+    AND a.policy=? AND a.model=? AND a.attempt || ':' || a.completed_at=?
+    AND a.error_code IS NULL AND a.images_expected=a.images_checked AND a.findings_json='{}'
+    AND NOT EXISTS (SELECT 1 FROM json_each(a.results_json) c
+      WHERE json_extract(c.value,'$.verdict.flagged') IS NOT 0 OR json_extract(c.value,'$.error') IS NOT NULL))`
+    : targetRecipe ? " AND EXISTS (SELECT 1 FROM community_recipes WHERE id=? AND recipe_checksum=? AND status='published')" : "";
+  const guardArgs = version ? [policy, model, version] : targetRecipe ? [recipeId, row.base_recipe_checksum] : [];
+  const writes = await database.batch([
+    database.prepare(`UPDATE community_submissions SET status = 'approved', moderator_notes = ?, reviewed_at = ?, reviewed_by = ?
+      WHERE id = ? AND status = 'pending' AND recipe_checksum=? AND payload_json=? AND target_recipe_id IS ? AND base_recipe_checksum IS ?
+        AND author_google_login=? AND submitter_user_id=?${guard}${review ? ' AND ' + review.where : ''}`)
+      .bind(notes, now, adminId, submissionId, row.recipe_checksum, row.payload_json, row.target_recipe_id, row.base_recipe_checksum,
+        row.author_google_login, row.submitter_user_id, ...guardArgs, ...(review?.values ?? [])),
     recipeMutation,
-    database.prepare("INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason) VALUES (?, ?, ?, 'approve', ?, ?, ?, NULL)").bind(eventId, adminId, now, submissionId, recipeId, notes),
+    database.prepare(`INSERT INTO admin_moderation_events (id, admin_user_id, created_at, action, submission_id, recipe_id, moderator_notes, rejection_reason)
+      SELECT ?, ?, ?, 'approve', ?, ?, ?, NULL WHERE changes()=1`).bind(eventId, adminId, now, submissionId, recipeId, notes),
   ]);
+  if (writes[0]?.meta?.changes !== 1) return jsonError("conflict", "Review changed. Refresh the queue.", 409);
   return jsonResponse({ ...submissionDto({ ...row, status: "approved", moderator_notes: notes, reviewed_at: now, reviewed_by: adminId }, true, targetRecipe), recipeId });
 }
 
@@ -457,6 +527,8 @@ export async function handleCommunityRequest(request: Request, env: CommunityEnv
     let admin;
     try { admin = await requireAdmin(request, env); } catch (error) { return error instanceof AuthError ? error.response : jsonError("unauthorized", "Administrator authentication is required", 401); }
     if (path === "/api/admin/community/submissions") return request.method === "GET" ? listSubmissions(url, database, env) : jsonError("method_not_allowed", "Method not allowed", 405);
+    if (path === "/api/admin/community/submissions/bulk-approve") return request.method === "POST"
+      ? bulkApprove(request, env, database, admin.id) : jsonError("method_not_allowed", "Method not allowed", 405);
     const retryMatch = path.match(/^\/api\/admin\/community\/submissions\/([^/]+)\/ai-moderation\/retry$/);
     if (retryMatch?.[1]) return request.method === "POST" ? retry(env, database, retryMatch[1], ctx)
       : jsonError("method_not_allowed", "Method not allowed", 405);

@@ -104,6 +104,7 @@ class MemoryD1 {
     return null;
   }
   async all(sql, v) {
+    if (sql.includes("FROM community_recipes WHERE submission_id IN")) return { results: [...this.recipes.values()].filter(r => v.includes(r.submission_id)) };
     if (sql.includes('INNER JOIN community_recipes r ON r.submission_id = s.id')) {
       const [limit, offset] = v;
       const rows = [...this.recipes.values()]
@@ -147,7 +148,10 @@ async function submitUpdate(database, recipeId, payload, baseRecipeChecksum, hea
   }) });
 }
 async function moderate(database, id, action) {
-  return api(database, `/api/admin/community/submissions/${id}`, { method: 'PATCH', headers: userHeaders({ 'X-Test-Admin': 'true' }), body: JSON.stringify({ action }) });
+  const path = `/api/admin/community/submissions/${id}`;
+  const headers = userHeaders({ 'X-Test-Admin': 'true' });
+  const { reviewVersion } = await (await api(database, path, { headers })).json();
+  return api(database, path, { method: 'PATCH', headers, body: JSON.stringify({ action, reviewVersion }) });
 }
 
 test('community master flag is disabled independently of personal routes', async () => {
