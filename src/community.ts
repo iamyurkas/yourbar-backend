@@ -151,10 +151,18 @@ function seedNumber(seed: string): number {
 async function optionalUser(request: Request, env: CommunityEnv): Promise<AuthenticatedUser | null | Response> {
   try { return await getOptionalUser(request, env); } catch (error) { return error instanceof AuthError ? error.response : jsonError("unauthorized", "Invalid authentication", 401); }
 }
+// Historical self-ratings can remain in storage but must not affect personalization or totals.
+const readerRatingSql = `(SELECT rating FROM community_recipe_ratings x
+  WHERE x.recipe_id = r.id AND x.user_id = ?
+    AND x.user_id <> COALESCE(r.author_user_id, '')
+    AND x.user_id <> ('google:' || lower(trim(r.author_google_login))))`;
+const excludeAuthorSql = `user_id <> COALESCE(community_recipes.author_user_id, '')
+  AND user_id <> ('google:' || lower(trim(community_recipes.author_google_login)))`;
+
 async function publishedRecipe(database: D1Database, recipeId: string, user: AuthenticatedUser | null): Promise<RecipeRow | null> {
   const statement = database.prepare(`SELECT r.*,
     ${user ? "EXISTS(SELECT 1 FROM community_recipe_saves s WHERE s.recipe_id = r.id AND s.user_id = ?)" : "0"} AS current_user_saved,
-    ${user ? "(SELECT rating FROM community_recipe_ratings x WHERE x.recipe_id = r.id AND x.user_id = ?)" : "NULL"} AS current_user_rating
+    ${user ? readerRatingSql : "NULL"} AS current_user_rating
     FROM community_recipes r WHERE r.id = ? AND r.status = 'published'`);
   return user ? statement.bind(user.id, user.id, recipeId).first<RecipeRow>() : statement.bind(recipeId).first<RecipeRow>();
 }
@@ -454,7 +462,7 @@ async function listRecipes(request: Request, env: CommunityEnv, database: D1Data
     : sort === "random" ? "ABS((CAST(r.random_key AS INTEGER) * 1103515245 + ?) % 2147483647), r.id" : "r.published_at DESC, r.id DESC";
   const selectValues: unknown[] = [];
   const savedSql = user ? "EXISTS(SELECT 1 FROM community_recipe_saves s WHERE s.recipe_id=r.id AND s.user_id=?)" : "0";
-  const ratingSql = user ? "(SELECT rating FROM community_recipe_ratings x WHERE x.recipe_id=r.id AND x.user_id=?)" : "NULL";
+  const ratingSql = user ? readerRatingSql : "NULL";
   if (user) selectValues.push(user.id, user.id);
   if (sort === "random") values.push(seedNumber(seed));
   values.push(limit + 1, offset);
@@ -490,7 +498,14 @@ async function saveRecipe(request: Request, env: CommunityEnv, database: D1Datab
 async function rateRecipe(request: Request, env: CommunityEnv, database: D1Database, recipeId: string, remove: boolean): Promise<Response> {
   let user: AuthenticatedUser;
   try { user = await requireUser(request, env); } catch (error) { return error instanceof AuthError ? error.response : jsonError("unauthorized", "Authentication is required", 401); }
-  if (!await publishedRecipe(database, recipeId, user)) return jsonError("not_found", "Community recipe was not found", 404);
+  const recipe = await publishedRecipe(database, recipeId, user);
+  if (!recipe) return jsonError("not_found", "Community recipe was not found", 404);
+  // Allow removal of a legacy self-rating but never create or replace one.
+  const authorLogin = recipe.author_google_login.trim().toLowerCase();
+  if (!remove && (user.id === recipe.author_user_id || user.id === "google:" + authorLogin ||
+      user.email?.trim().toLowerCase() === authorLogin)) {
+    return jsonError("author_rating_forbidden", "Authors cannot rate their own Community recipes", 403);
+  }
   const now = new Date().toISOString();
   let mutation;
   if (remove) {
@@ -505,8 +520,10 @@ async function rateRecipe(request: Request, env: CommunityEnv, database: D1Datab
   await database.batch([
     mutation,
     database.prepare(`UPDATE community_recipes SET
-      rating_count = (SELECT COUNT(*) FROM community_recipe_ratings WHERE recipe_id = ?),
-      rating_sum = COALESCE((SELECT SUM(rating) FROM community_recipe_ratings WHERE recipe_id = ?), 0),
+      rating_count = (SELECT COUNT(*) FROM community_recipe_ratings WHERE recipe_id = ?
+        AND ${excludeAuthorSql}),
+      rating_sum = COALESCE((SELECT SUM(rating) FROM community_recipe_ratings WHERE recipe_id = ?
+        AND ${excludeAuthorSql}), 0),
       updated_at = ? WHERE id = ?`).bind(recipeId, recipeId, now, recipeId),
   ]);
   const updated = await publishedRecipe(database, recipeId, user);
